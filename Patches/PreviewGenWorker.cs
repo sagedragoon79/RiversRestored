@@ -135,7 +135,7 @@ namespace RiversRestored.Patches
             // Find a MonoBehaviour to host the coroutine. The PreviewOverlay
             // is already DontDestroyOnLoad and present whenever we'd want
             // to trigger a preview.
-            var host = UnityEngine.Object.FindObjectOfType<PreviewOverlay>();
+            var host = PreviewOverlay.Instance;
             if (host == null)
             {
                 Log("No PreviewOverlay host MonoBehaviour found — can't start coroutine.");
@@ -194,13 +194,20 @@ namespace RiversRestored.Patches
             return _busy || _mapSceneLoadedByUs || _sceneInitPending || IsPreviewActive;
         }
 
+        /// <summary>True when a preview left anything behind: worker state or
+        /// its "Map" scene. Used by the load-save prefix (StartNewGamePatch)
+        /// to skip the teardown when there's nothing to tear down.</summary>
+        public static bool HasPreviewToCancel()
+        {
+            return HasActivePreviewState() || TryGetPreviewMapScene(out _);
+        }
+
         /// <summary>Force teardown of the preview worker. Mirrors Pangu's
         /// CancelSeedPreviewBuild + DisposeSeedPreviewWorker
         /// (Pangu_FF.decompiled.cs:2197, 3183). Called from:
         ///   • StartNewGamePatch.Prefix — when user clicks Start
         ///   • RiversRestoredMod.OnSceneWasInitialized — when FF (not us)
         ///     re-initializes the Map scene for gameplay
-        ///   • TickUnloadWatchdog — belt-and-braces fallback
         ///
         /// Stops worker coroutines, sets the cancel flag so an in-flight
         /// PreviewCoroutine bails out before rendering, optionally
@@ -221,6 +228,7 @@ namespace RiversRestored.Patches
                 StopWorkerCoroutines();
                 _busy = false;
                 _activeWorkerTG = null;
+                MapPreviewRenderer.PreviewSeedText = "";
                 CaptionReady = false;
                 // CRITICAL: do NOT clear IsPreviewActive here when
                 // unloading. StopAllCoroutines doesn't preempt code
@@ -246,10 +254,9 @@ namespace RiversRestored.Patches
                     // state and FF must NOT inherit it. The unload-async
                     // op kicked off here completes well before FF's
                     // gameplay flow reaches its own LoadSceneAsync("Map").
-                    var sc = SceneManager.GetSceneByName("Map");
-                    if (sc.IsValid() && sc.isLoaded)
+                    if (TryGetPreviewMapScene(out var sc))
                     {
-                        var host = UnityEngine.Object.FindObjectOfType<PreviewOverlay>();
+                        var host = PreviewOverlay.Instance;
                         if (host != null)
                         {
                             host.StartCoroutine(UnloadMapScene());
@@ -266,12 +273,15 @@ namespace RiversRestored.Patches
                     {
                         _mapSceneLoadedByUs = false;
                         _sceneInitPending = false;
+                        _ourMapSceneHandle = 0;
                     }
                 }
                 else
                 {
+                    // FF owns the scene transition now (our scene is gone).
                     _mapSceneLoadedByUs = false;
                     _sceneInitPending = false;
+                    _ourMapSceneHandle = 0;
                 }
             }
             catch (Exception ex) { Log($"HardCancel failed: {ex.Message}"); }
@@ -342,6 +352,7 @@ namespace RiversRestored.Patches
                     yield break;
                 }
                 Log($"Seed from UI: '{rawSeed}'");
+                MapPreviewRenderer.PreviewSeedText = rawSeed;
 
                 if (!TryDecodeSeedString(rawSeed, out int terrainSeed,
                     out int themeId, out int mountainValue, out int waterValue))
@@ -601,7 +612,7 @@ namespace RiversRestored.Patches
                     _pendingRestart = false;
                     _cancelled = false;  // clear so next gen runs
                     Log("Soft-restart firing.");
-                    var host2 = UnityEngine.Object.FindObjectOfType<PreviewOverlay>();
+                    var host2 = PreviewOverlay.Instance;
                     if (host2 != null)
                     {
                         _busy = true;
@@ -633,32 +644,48 @@ namespace RiversRestored.Patches
             // discriminator in RiversRestoredMod knows the load is ours.
             _sceneInitPending = true;
             while (!op.isDone) yield return null;
+            // At the menu this is the only "Map"; remember exactly which scene
+            // is ours (see TryGetPreviewMapScene).
+            var loaded = SceneManager.GetSceneByName("Map");
+            if (loaded.IsValid()) _ourMapSceneHandle = loaded.handle;
             Log("'Map' scene load complete.");
         }
 
         private static IEnumerator UnloadMapScene()
         {
-            var sc = SceneManager.GetSceneByName("Map");
-            if (!sc.IsValid() || !sc.isLoaded)
+            if (!TryGetPreviewMapScene(out var sc))
             {
                 // Nothing to unload — clear gate and exit.
                 IsPreviewActive = false;
                 _mapSceneLoadedByUs = false;
                 _sceneInitPending = false;
+                _ourMapSceneHandle = 0;
                 yield break;
             }
             AsyncOperation? op = null;
             try { op = SceneManager.UnloadSceneAsync(sc); }
             catch (Exception ex)
             {
+                // Typically FF's own scene change already removed it.
                 Log($"UnloadSceneAsync failed: {ex.Message}");
                 IsPreviewActive = false;
+                _mapSceneLoadedByUs = false;
+                _sceneInitPending = false;
+                _ourMapSceneHandle = 0;
                 yield break;
             }
-            if (op == null) { IsPreviewActive = false; yield break; }
+            if (op == null)
+            {
+                IsPreviewActive = false;
+                _mapSceneLoadedByUs = false;
+                _sceneInitPending = false;
+                _ourMapSceneHandle = 0;
+                yield break;
+            }
             while (!op.isDone) yield return null;
             _mapSceneLoadedByUs = false;
             _sceneInitPending = false;
+            _ourMapSceneHandle = 0;
             // Clear the gate AFTER unload completes. Any in-flight hook
             // that races to fire between StopWorkerCoroutines and this
             // line still sees IsPreviewActive=true and bails. Once the
@@ -704,60 +731,42 @@ namespace RiversRestored.Patches
             Log($"{label} done: {steps} steps in {(Time.realtimeSinceStartup - startedAt):0.00}s.");
         }
 
-        /// <summary>Pangu-pattern unload trigger. Called every frame from
-        /// PreviewOverlay.Update. When the user clicks Start (gameplay
-        /// context activates — GameManager.terrainManager becomes non-null),
-        /// we stop our worker's coroutines and unload the Map scene we
-        /// loaded for previews. This prevents the preview's mutated TGC
-        /// from polluting the actual game's gen and hanging the load
-        /// screen. Mirrors Pangu's StartSeedPreviewTemplateSceneUnloadIfNeeded
-        /// (Pangu_FF.cs:3204).</summary>
-        public static void TickUnloadWatchdog(MonoBehaviour host)
-        {
-            // BELT-AND-BRACES fallback only. The primary cleanup paths
-            // are now StartNewGamePatch.Prefix (fires when user clicks
-            // Start) and RiversRestoredMod.OnSceneWasInitialized
-            // (fires when FF re-initializes the Map scene). This
-            // watchdog only triggers if both of those somehow missed —
-            // by then GameManager.terrainManager has been wired up,
-            // which means FF is mid-initialization. Don't try to
-            // unload at this point (the scene is now FF-owned), just
-            // stop any rogue coroutines and clear our flags.
-            if (!_mapSceneLoadedByUs) return;
-            if (_busy) return;  // mid-preview, don't yank the rug
-            if (!IsGameplayContextActive()) return;
+        // v1.8.1: the per-frame TickUnloadWatchdog (Pangu's
+        // StartSeedPreviewTemplateSceneUnloadIfNeeded) is gone. Its
+        // gameplay check asked for GameManager.Instance via
+        // GetProperty("Instance", Public | Static), which can't see a static
+        // inherited from UnitySingleton<T> without FlattenHierarchy, so it
+        // never fired, yet it paid a full-assembly type scan every frame
+        // the preview's Map scene sat loaded. Making it work now would be
+        // worse than deleting it: by the time it could fire, the Map scene
+        // is FF's, and StopWorkerCoroutines would kill FF's own generation.
+        // Cleanup stays with StartNewGamePatch.Prefix and
+        // OnSceneWasInitialized.
 
-            Log("Watchdog: gameplay context active without prior cleanup — stopping coroutines and releasing scene flag (FF owns it now).");
-            StopWorkerCoroutines();
-            _mapSceneLoadedByUs = false;
-            _sceneInitPending = false;
-        }
+        // Handle of the "Map" scene RR loaded for the preview (0 = none).
+        private static int _ourMapSceneHandle;
 
-        /// <summary>Pangu's IsGameplayContextActive (line 1917): returns
-        /// true once GameManager.Instance has a terrainManager wired up,
-        /// i.e. the actual game's terrain is being initialized. This is
-        /// the signal that gameplay is starting and we must release the
-        /// preview's hold on the Map scene.</summary>
-        private static bool IsGameplayContextActive()
+        /// <summary>The preview's "Map" scene: the one RR loaded (matched by
+        /// handle), or, while no game is running (no 'Frontier' scene), any
+        /// loaded "Map". Returns false when the only "Map" around is FF's
+        /// gameplay scene, which shares the name: every scene-wide action in
+        /// this class (stop coroutines, unload, generator lookup) goes through
+        /// here so none of them can ever reach FF's own scene.</summary>
+        private static bool TryGetPreviewMapScene(out Scene scene)
         {
-            try
+            scene = default;
+            bool gameplay = false;
+            Scene byName = default;
+            for (int i = 0; i < SceneManager.sceneCount; i++)
             {
-                Type? gmType = AccessTools.TypeByName("GameManager");
-                if (gmType == null) return false;
-                var instProp = gmType.GetProperty("Instance",
-                    BindingFlags.Public | BindingFlags.Static);
-                var inst = instProp?.GetValue(null);
-                if (inst == null) return false;
-                var tmField = gmType.GetField("terrainManager",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                var tmProp = tmField == null
-                    ? gmType.GetProperty("terrainManager",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                    : null;
-                var tm = tmField?.GetValue(inst) ?? tmProp?.GetValue(inst);
-                return tm is UnityEngine.Object o && o != null;
+                var s = SceneManager.GetSceneAt(i);
+                if (s.name == "Frontier") gameplay = true;
+                if (s.name != "Map" || !s.isLoaded) continue;
+                if (_ourMapSceneHandle != 0 && s.handle == _ourMapSceneHandle) { scene = s; return true; }
+                byName = s;
             }
-            catch { return false; }
+            if (!gameplay && byName.IsValid()) { scene = byName; return true; }
+            return false;
         }
 
         /// <summary>Stop all coroutines on the worker TGC + TG before
@@ -768,8 +777,10 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var sc = SceneManager.GetSceneByName("Map");
-                if (!sc.IsValid() || !sc.isLoaded) return;
+                // Only the preview's own scene. FF's gameplay scene is also named
+                // "Map"; stopping its coroutines kills the game's generation and
+                // the load hangs forever at 0% CPU (2026-10-23).
+                if (!TryGetPreviewMapScene(out var sc)) return;
                 var roots = sc.GetRootGameObjects();
                 if (roots == null) return;
                 foreach (var root in roots)
@@ -792,8 +803,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var sc = SceneManager.GetSceneByName("Map");
-                if (!sc.IsValid() || !sc.isLoaded) return null;
+                if (!TryGetPreviewMapScene(out var sc)) return null;
                 var roots = sc.GetRootGameObjects();
                 if (roots == null) return null;
                 foreach (var root in roots)
@@ -817,11 +827,25 @@ namespace RiversRestored.Patches
         {
             if (RiverSettingsPatch.CachedGenerator != null)
                 return RiverSettingsPatch.CachedGenerator;
+            // The generator lives in the 'Map' scene. At the menu before the
+            // first preview there's none, and the scene-wide scan costs
+            // ~350 ms there just to return null.
+            if (!SceneManager.GetSceneByName("Map").isLoaded) return null;
             return UnityEngine.Object.FindObjectOfType<TerrainGenerator>();
         }
 
         private static string TryReadSeedFromUI()
         {
+            // The overlay already caches FF's New Game seed field; reading it
+            // skips a FindObjectsOfTypeAll<TMP_InputField> scan (~400 ms) on
+            // every preview restart.
+            try
+            {
+                string cached = PreviewOverlay.Instance != null
+                    ? PreviewOverlay.Instance.ReadCachedSeedFieldText() : "";
+                if (!string.IsNullOrEmpty(cached)) return cached;
+            }
+            catch { }
             try
             {
                 var allInputs = Resources.FindObjectsOfTypeAll<TMPro.TMP_InputField>();
@@ -852,7 +876,7 @@ namespace RiversRestored.Patches
             terrainSeed = 1; themeId = 0; mountainValue = 0; waterValue = 0;
             try
             {
-                var smType = AccessTools.TypeByName("SettingsManager");
+                var smType = TypeCache.Get("SettingsManager");
                 if (smType == null) { Log("SettingsManager type not found."); return false; }
 
                 // SeedToSettings(string, ref int, ref byte, ref byte, ref byte)
@@ -890,7 +914,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                Type? rsmType = AccessTools.TypeByName("RuntimeScriptableObjectManager");
+                Type? rsmType = TypeCache.Get("RuntimeScriptableObjectManager");
                 if (rsmType == null)
                 {
                     Log("RuntimeScriptableObjectManager type not found — skipping preflight.");
@@ -967,7 +991,7 @@ namespace RiversRestored.Patches
             //   enum 2 (Small)  → caption idx 0
             try
             {
-                var smType = AccessTools.TypeByName("SettingsManager");
+                var smType = TypeCache.Get("SettingsManager");
                 if (smType != null)
                 {
                     // mapSizeValue is a STATIC PROPERTY in
@@ -1012,8 +1036,8 @@ namespace RiversRestored.Patches
             catch { }
             idxForCaption = 1;
             // Default to Medium = enum value 1.
-            var sizeType = AccessTools.TypeByName("TerrainGeneratorController+Size")
-                          ?? AccessTools.TypeByName("TerrainGeneratorController.Size");
+            var sizeType = TypeCache.Get("TerrainGeneratorController+Size")
+                          ?? TypeCache.Get("TerrainGeneratorController.Size");
             return sizeType != null
                 ? Enum.ToObject(sizeType, 1)
                 : (object)1;
@@ -1026,7 +1050,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var gaType = AccessTools.TypeByName("GlobalAssets");
+                var gaType = TypeCache.Get("GlobalAssets");
                 if (gaType == null) { Log("GlobalAssets type not found."); return null; }
                 var mtdField = gaType.GetField("mapTypeData",
                     BindingFlags.Public | BindingFlags.Static);
@@ -1071,7 +1095,7 @@ namespace RiversRestored.Patches
                 // a field — same property-vs-field gotcha that hit
                 // mapSizeValue. Read property first, fall back to the
                 // _mapType backing field.
-                var smType = AccessTools.TypeByName("SettingsManager");
+                var smType = TypeCache.Get("SettingsManager");
                 if (smType != null)
                 {
                     var instProp = smType.GetProperty("Instance",
@@ -1279,11 +1303,12 @@ namespace RiversRestored.Patches
                 // user — offset -1 maps stored values back to UI labels.
                 string wld = ReadDifficulty("animalDifficultyValue", offset: -1);
                 string raid = ReadDifficulty("raiderDifficultyValue", offset: -1);
-                Log($"  Difficulty raw values: " +
-                    $"resources={ReadDifficultyRaw("startingResourcesDifficultyValue")} " +
-                    $"disease={ReadDifficultyRaw("diseaseDifficultyValue")} " +
-                    $"animal={ReadDifficultyRaw("animalDifficultyValue")} " +
-                    $"raider={ReadDifficultyRaw("raiderDifficultyValue")}");
+                if (RiversRestoredMod.VerboseDiagnostics?.Value ?? false)
+                    Log($"  Difficulty raw values: " +
+                        $"resources={ReadDifficultyRaw("startingResourcesDifficultyValue")} " +
+                        $"disease={ReadDifficultyRaw("diseaseDifficultyValue")} " +
+                        $"animal={ReadDifficultyRaw("animalDifficultyValue")} " +
+                        $"raider={ReadDifficultyRaw("raiderDifficultyValue")}");
 
                 // 3 columns × 2 rows:
                 //   Left:    "Seed X · Biome · Size"     | "N river(s) · N% water"
@@ -1313,7 +1338,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var smType = AccessTools.TypeByName("SettingsManager");
+                var smType = TypeCache.Get("SettingsManager");
                 if (smType == null) return "?";
                 var prop = smType.GetProperty(fieldName,
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
@@ -1349,7 +1374,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var smType = AccessTools.TypeByName("SettingsManager");
+                var smType = TypeCache.Get("SettingsManager");
                 if (smType == null) return "?";
                 var prop = smType.GetProperty(fieldName,
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);

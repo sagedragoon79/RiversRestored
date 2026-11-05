@@ -49,8 +49,20 @@ namespace RiversRestored.Patches
         //        expensive walk-and-stamp + cell-adjacency merge that v1/v2
         //        had to run. Reload time drops from seconds to milliseconds.
         //        v1/v2 sidecars are still readable (we fall back to walk-and-stamp).
-        const int SIDECAR_VERSION = 3;
+        //   v4 — adds the map seed right after the version (v1.8.1), and the
+        //        file moves to Save\{town folder}.rivers (TownSaveKey). Load
+        //        ignores a v4 file whose seed doesn't match the map.
+        const int SIDECAR_VERSION = 4;
         const string SIDECAR_EXTENSION = ".rivers";
+
+        // A new town's first save has no town folder yet when our Save postfix
+        // runs (SaveInternal runs later, in FF's save coroutine). Its data
+        // waits here until OnUpdate sees the folder appear.
+        private static List<RiverData>? _pendingWrite;
+        private static int _pendingSeed;
+        // Town written this session. River data can't change after generation,
+        // so later saves (autosaves every few minutes) skip the rewrite.
+        private static string _writtenKey = "";
 
         // Restoration is gated behind these flags so we only restore once per
         // load and we don't fight the carver/injection guards.
@@ -70,20 +82,159 @@ namespace RiversRestored.Patches
         /// sidecar write without this cache.</summary>
         public static List<RiverData>? CachedSidecarData { get; private set; } = null;
 
+        /// <summary>True once Terrain2Builder has written the final heightmap
+        /// this scene (set in the BTS03 prefix). See RiverCarver.</summary>
+        public static bool TerrainBuiltThisScene { get; private set; } = false;
+
         /// <summary>Reset on scene load so the next save load can restore again.</summary>
         public static void ResetForSceneLoad()
         {
+            FlushPendingSidecar();   // last chance for a save that finished during the transition
+            TerrainBuiltThisScene = false;
+            _pendingWrite = null;
+            _writtenKey = "";
             RestorePending = false;
             PendingSaveName = null;
             RestoredThisLoad = false;
             CachedSidecarData = null;
         }
 
+        /// <summary>Writes a deferred first-save sidecar once FF has created the
+        /// town's save folder. Called every frame from OnUpdate; a null check
+        /// when nothing is waiting.</summary>
+        public static void FlushPendingSidecar()
+        {
+            if (_pendingWrite == null) return;
+            string key = TownSaveKey.Current();
+            if (key.Length == 0) return;
+            var data = _pendingWrite;
+            _pendingWrite = null;
+            WriteForTown(key, data, _pendingSeed, "deferred first save");
+        }
+
+        /// <summary>Write this town's sidecar (v4, seed-stamped) and remember the
+        /// key so later saves this session skip the identical rewrite.</summary>
+        private static void WriteForTown(string key, List<RiverData> data, int seed, string source)
+        {
+            try
+            {
+                string path = TownSaveKey.SidecarPath(key, SIDECAR_EXTENSION);
+                int totalPoints = 0;
+                TownSaveKey.WriteAtomically(path, tmp => totalPoints = WriteSidecar(tmp, data, seed));
+                _writtenKey = key;
+                Log($"Saved {data.Count} rivers ({totalPoints} points, seed {seed}) from {source} → {path}");
+            }
+            catch (Exception ex)
+            {
+                Log($"Sidecar write for town '{key}' failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>Find, verify, and read the river sidecar for the save that's
+        /// loading. Order: the town-keyed file (v4, seed-checked); then the
+        /// pre-1.8.1 flat files (bare save name, the town's name, the old
+        /// canonical path). A legacy file carries no seed, so it's accepted only
+        /// when its rivers sit in carved channels on the loaded terrain, and a
+        /// hit is copied to the town key at once. Returns null (logged) when no
+        /// sidecar fits: a vanilla save or a map without rivers.</summary>
+        private static List<RiverData>? LoadSidecarForTown(string savePath, TerrainGenerator tg, Component builder)
+        {
+            int seed = tg.terrainSettings.seed;
+            string key = TownSaveKey.FromSavePath(savePath);
+            if (key.Length == 0) key = TownSaveKey.Current();
+
+            if (key.Length > 0)
+            {
+                string keyed = TownSaveKey.SidecarPath(key, SIDECAR_EXTENSION);
+                if (File.Exists(keyed))
+                {
+                    var data = ReadSidecarRivers(keyed, out int fileSeed, out int version);
+                    if (data != null && data.Count > 0 && (version < 4 || fileSeed == seed))
+                    {
+                        _writtenKey = key;   // already on disk, no rewrite needed this session
+                        Log($"Load: town sidecar {keyed} ({data.Count} river(s), seed {fileSeed})");
+                        return data;
+                    }
+                    Log($"Load: town sidecar {keyed} doesn't fit this map (seed {fileSeed}, map seed {seed}) — ignoring it.");
+                }
+            }
+
+            // Pre-1.8.1 files. "AutoSave 1"/"AutoSave 2" were shared by every
+            // town, so any of these can belong to another town.
+            var candidates = new List<string>
+            {
+                TownSaveKey.LegacyFlatPath(savePath, SIDECAR_EXTENSION),
+            };
+            if (key.Length > 0)
+                candidates.Add(TownSaveKey.LegacyFlatPath(TownSaveKey.TownName(key), SIDECAR_EXTENSION));
+            if (savePath.IndexOf('/') >= 0)
+                candidates.Add(TownSaveKey.LegacyCanonicalPath(savePath, SIDECAR_EXTENSION));
+
+            LibTerrain2.Terrain2? terrain = builder != null ? builder.GetComponent<LibTerrain2.Terrain2>() : null;
+            float waterY = ComputeWaterY(tg);
+            foreach (string path in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!File.Exists(path)) continue;
+                var data = ReadSidecarRivers(path, out int fileSeed, out int version);
+                if (data == null || data.Count == 0) continue;
+                if (version >= 4 && fileSeed != seed)
+                {
+                    Log($"Load: legacy-path sidecar {path} is for seed {fileSeed}, map seed {seed} — skipping it.");
+                    continue;
+                }
+                if (!SitsInChannels(data, terrain, waterY, out string detail))
+                {
+                    Log($"Load: legacy sidecar {path} doesn't match this map ({detail}) — another town's rivers; skipping it.");
+                    continue;
+                }
+                Log($"Load: legacy sidecar {path} matches this map ({detail}).");
+                if (key.Length > 0) WriteForTown(key, data, seed, $"migrated legacy sidecar {Path.GetFileName(path)}");
+                return data;
+            }
+
+            Log($"Load: no river sidecar fits town '{key}' (save '{savePath}') — vanilla save or non-Rivers map.");
+            return null;
+        }
+
+        /// <summary>True when most sampled control points sit under the water
+        /// surface on the loaded terrain. Control points are the carved
+        /// centerline (the carver's jitter fades to zero at each one), so a
+        /// sidecar from this map scores near 100%, while another town's rivers
+        /// land mostly on dry ground. Accepts when there's no terrain to check,
+        /// which is the pre-1.8.1 behavior.</summary>
+        private static bool SitsInChannels(List<RiverData> data, LibTerrain2.Terrain2? terrain,
+                                           float waterY, out string detail)
+        {
+            if (terrain == null || waterY <= 0f)
+            {
+                detail = "no terrain to check against; accepted";
+                return true;
+            }
+            int total = 0;
+            foreach (var rd in data) total += rd?.Points?.Count ?? 0;
+            if (total == 0) { detail = "no control points"; return false; }
+
+            int stride = Math.Max(1, total / 64);
+            int index = 0, sampled = 0, wet = 0;
+            foreach (var rd in data)
+            {
+                if (rd?.Points == null) continue;
+                foreach (var p in rd.Points)
+                {
+                    if (index++ % stride != 0) continue;
+                    sampled++;
+                    if (terrain.GetHeight(p.Pos) < waterY - 0.05f) wet++;
+                }
+            }
+            detail = $"{wet}/{sampled} sampled control points under water level {waterY:F2} m";
+            return sampled > 0 && wet >= sampled * 0.6f;
+        }
+
         public static void Apply(HarmonyLib.Harmony harmony)
         {
             try
             {
-                Type? smType = AccessTools.TypeByName("SaveManager");
+                Type? smType = TypeCache.Get("SaveManager");
                 if (smType == null)
                 {
                     Log("SaveManager type not found — persistence disabled.");
@@ -125,7 +276,7 @@ namespace RiversRestored.Patches
                 // FF has cleared and (no-op) populated the bucket, we
                 // Instantiate fresh WaterPaths from the sidecar, and they
                 // persist because nothing else touches them.
-                Type? builderType = AccessTools.TypeByName("Terrain2Builder");
+                Type? builderType = TypeCache.Get("Terrain2Builder");
                 if (builderType != null)
                 {
                     MethodInfo? bts03 = AccessTools.Method(builderType, "BuildTerrainShared03");
@@ -169,9 +320,15 @@ namespace RiversRestored.Patches
         /// </summary>
         private static void BuildTerrainShared03Prefix(Component __instance)
         {
+            // Both terrain builders (generated and loaded) have written the
+            // final heightmap by the time they call BuildTerrainShared03. From
+            // here on, a river carve must write the live terrain too
+            // (RiverCarver); before it, FF overwrites the live terrain from
+            // heightNoise, so heightNoise writes are all that count.
+            TerrainBuiltThisScene = true;
             try
             {
-                var tgType = AccessTools.TypeByName("TerrainGen.TerrainGenerator");
+                var tgType = TypeCache.Get("TerrainGen.TerrainGenerator");
                 if (tgType == null) return;
                 var tgComp = __instance.GetComponent(tgType);
                 var tg = tgComp as TerrainGenerator ?? RiverSettingsPatch.CachedGenerator;
@@ -292,7 +449,7 @@ namespace RiversRestored.Patches
             {
                 if (RestoredThisLoad) return;
 
-                var tgType = AccessTools.TypeByName("TerrainGen.TerrainGenerator");
+                var tgType = TypeCache.Get("TerrainGen.TerrainGenerator");
                 if (tgType == null) { Log("BTS03 postfix: TerrainGenerator type missing"); return; }
                 var tgComp = __instance.GetComponent(tgType);
                 var tg = tgComp as TerrainGenerator ?? RiverSettingsPatch.CachedGenerator;
@@ -304,43 +461,47 @@ namespace RiversRestored.Patches
 
                 Log("BTS03 postfix: save-load detected, attempting river restore…");
 
-                // Diagnostic: dump post-reload waterAreas state so we can
-                // see whether our river WaterAreas survived FF's
-                // deserialization round-trip and what bounds they have.
-                try
+                // Diagnostic (VerboseDiagnostics only): dump post-reload
+                // waterAreas state so we can see whether our river WaterAreas
+                // survived FF's deserialization round-trip and what bounds
+                // they have.
+                if (RiversRestoredMod.VerboseDiagnostics?.Value ?? false)
                 {
-                    var gdField2 = AccessTools.Field(typeof(TerrainGenerator), "_generationData");
-                    var gd2 = gdField2?.GetValue(tg);
-                    if (gd2 != null)
+                    try
                     {
-                        var waField = gd2.GetType().GetField("waterAreas",
-                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        var was = waField?.GetValue(gd2) as System.Collections.IList;
-                        Log($"BTS03 postfix: post-reload waterAreas.Count = {was?.Count ?? -1}");
-                        if (was != null)
+                        var gdField2 = AccessTools.Field(typeof(TerrainGenerator), "_generationData");
+                        var gd2 = gdField2?.GetValue(tg);
+                        if (gd2 != null)
                         {
-                            for (int i = 0; i < was.Count; i++)
+                            var waField = gd2.GetType().GetField("waterAreas",
+                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                            var was = waField?.GetValue(gd2) as System.Collections.IList;
+                            Log($"BTS03 postfix: post-reload waterAreas.Count = {was?.Count ?? -1}");
+                            if (was != null)
                             {
-                                var area = was[i];
-                                if (area == null) continue;
-                                Type at = area.GetType();
-                                int aMinX = (int)(at.GetField("minX")?.GetValue(area) ?? -1);
-                                int aMinZ = (int)(at.GetField("minZ")?.GetValue(area) ?? -1);
-                                int aMaxX = (int)(at.GetField("maxX")?.GetValue(area) ?? -1);
-                                int aMaxZ = (int)(at.GetField("maxZ")?.GetValue(area) ?? -1);
-                                var wt = at.GetField("waterType")?.GetValue(area) as UnityEngine.Object;
-                                var pts = at.GetField("points")?.GetValue(area) as System.Array;
-                                int ptsW = pts?.GetLength(0) ?? -1;
-                                int ptsH = pts?.GetLength(1) ?? -1;
-                                var edge = at.GetField("edge")?.GetValue(area) as System.Array;
-                                var shore = at.GetField("shore")?.GetValue(area) as System.Array;
-                                Log($"  WA[{i}] wt='{wt?.name ?? "NULL"}' bounds=[{aMinX},{aMinZ}..{aMaxX},{aMaxZ}] " +
-                                    $"points={ptsW}x{ptsH} edge={edge?.Length ?? -1} shore={shore?.Length ?? -1}");
+                                for (int i = 0; i < was.Count; i++)
+                                {
+                                    var area = was[i];
+                                    if (area == null) continue;
+                                    Type at = area.GetType();
+                                    int aMinX = (int)(at.GetField("minX")?.GetValue(area) ?? -1);
+                                    int aMinZ = (int)(at.GetField("minZ")?.GetValue(area) ?? -1);
+                                    int aMaxX = (int)(at.GetField("maxX")?.GetValue(area) ?? -1);
+                                    int aMaxZ = (int)(at.GetField("maxZ")?.GetValue(area) ?? -1);
+                                    var wt = at.GetField("waterType")?.GetValue(area) as UnityEngine.Object;
+                                    var pts = at.GetField("points")?.GetValue(area) as System.Array;
+                                    int ptsW = pts?.GetLength(0) ?? -1;
+                                    int ptsH = pts?.GetLength(1) ?? -1;
+                                    var edge = at.GetField("edge")?.GetValue(area) as System.Array;
+                                    var shore = at.GetField("shore")?.GetValue(area) as System.Array;
+                                    Log($"  WA[{i}] wt='{wt?.name ?? "NULL"}' bounds=[{aMinX},{aMinZ}..{aMaxX},{aMaxZ}] " +
+                                        $"points={ptsW}x{ptsH} edge={edge?.Length ?? -1} shore={shore?.Length ?? -1}");
+                                }
                             }
                         }
                     }
+                    catch (Exception dex) { Log($"  diag-dump exception: {dex.Message}"); }
                 }
-                catch (Exception dex) { Log($"  diag-dump exception: {dex.Message}"); }
 
                 string? saveName = PendingSaveName;
                 if (string.IsNullOrEmpty(saveName)) saveName = TryFindLoadedSaveName();
@@ -351,23 +512,9 @@ namespace RiversRestored.Patches
                     return;
                 }
 
-                Type? smType = AccessTools.TypeByName("SaveManager");
-                if (smType == null) { Log("BTS03 postfix: SaveManager type missing"); return; }
-                var smInstance = UnityEngine.Object.FindObjectOfType(smType);
-                if (smInstance == null) { Log("BTS03 postfix: SaveManager instance not found"); return; }
-
-                string sidecarPath = ResolveSidecarPath(smInstance, saveName!, isSave: false);
-                if (string.IsNullOrEmpty(sidecarPath) || !File.Exists(sidecarPath))
-                {
-                    Log($"BTS03 postfix: no sidecar at {sidecarPath} — vanilla save or non-Rivers map.");
-                    RestoredThisLoad = true;
-                    return;
-                }
-
-                var riverData = ReadSidecarRivers(sidecarPath);
+                var riverData = LoadSidecarForTown(saveName!, tg, __instance);
                 if (riverData == null || riverData.Count == 0)
                 {
-                    Log("BTS03 postfix: sidecar empty/unreadable — skipping.");
                     RestoredThisLoad = true;
                     return;
                 }
@@ -461,7 +608,7 @@ namespace RiversRestored.Patches
                 {
                     try
                     {
-                        Type? fmType = AccessTools.TypeByName("FishingManager");
+                        Type? fmType = TypeCache.Get("FishingManager");
                         var fm = fmType != null ? UnityEngine.Object.FindObjectOfType(fmType) : null;
                         if (fm != null)
                         {
@@ -519,7 +666,7 @@ namespace RiversRestored.Patches
                 int trackedBounds = RiverWaterAreaBuilder.RiverWaterAreaBounds.Count;
 
                 // Resolve WaterArea fields once
-                Type? waType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterArea");
+                Type? waType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterArea");
                 if (waType == null) { Log("[SavePre] WaterArea type missing"); return; }
                 var fMinX = waType.GetField("minX");
                 var fMinZ = waType.GetField("minZ");
@@ -579,12 +726,11 @@ namespace RiversRestored.Patches
                 var tg = RiverSettingsPatch.CachedGenerator;
                 if (tg == null) { Log("Save: no cached TerrainGenerator — skipping."); return; }
 
-                string sidecarPath = ResolveSidecarPath(__instance, savedGameFileNameNoExtension, isSave: true);
-                if (string.IsNullOrEmpty(sidecarPath))
-                {
-                    Log("Save: could not resolve sidecar path — skipping.");
-                    return;
-                }
+                // One sidecar per town (TownSaveKey). River data can't change
+                // after generation, so once this session has written the
+                // town's file, later saves (autosaves) skip the rewrite.
+                string key = TownSaveKey.Current();
+                if (key.Length > 0 && key == _writtenKey) return;
 
                 // Prefer live _generationData.rivers (fresh gen has it populated).
                 // Fall back to CachedSidecarData for second-save-after-reload —
@@ -629,8 +775,19 @@ namespace RiversRestored.Patches
                     Log("Save: no rivers in _generationData and no cached sidecar — skipping (vanilla map).");
                     return;
                 }
-                int totalPoints = WriteSidecar(sidecarPath, dataToWrite);
-                Log($"Saved {dataToWrite.Count} rivers ({totalPoints} points) from {source} → {sidecarPath}");
+
+                int seed = tg.terrainSettings.seed;
+                if (key.Length == 0)
+                {
+                    // A new town's first save: SaveInternal creates the town
+                    // folder later, in FF's save coroutine. FlushPendingSidecar
+                    // (OnUpdate) writes the file once the folder exists.
+                    _pendingWrite = dataToWrite;
+                    _pendingSeed = seed;
+                    Log($"Save '{savedGameFileNameNoExtension}': town folder not created yet — sidecar write deferred.");
+                    return;
+                }
+                WriteForTown(key, dataToWrite, seed, source);
             }
             catch (Exception ex)
             {
@@ -638,113 +795,12 @@ namespace RiversRestored.Patches
             }
         }
 
-        /// <summary>
-        /// Compute the .rivers sidecar path next to FF's .map for this save.
-        /// Format mirrors Pangu's path construction: `Save/<gameFolder>/<saveName>.rivers`.
-        /// </summary>
-        /// <summary>
-        /// Compute the .rivers sidecar path. Behavior differs between save
-        /// and load because <c>SaveManager.activeSaveFileName</c> is unreliable:
-        ///
-        /// At SAVE time, asf is often stale (still pointing at the previous
-        /// save name) — so we use the bare <paramref name="saveNameOrPath"/>
-        /// (which is the actual save name being written), giving a flat path
-        /// like <c>Save/{saveName}.rivers</c>.
-        ///
-        /// At LOAD time, FF passes the canonical "{slotFolder}/{saveName}"
-        /// form via both arg and asf, so we try canonical first
-        /// (<c>Save/{slotFolder}/{saveName}.rivers</c>), then fall back to the
-        /// flat path used by save (<c>Save/{saveName}.rivers</c>).
-        /// </summary>
-        private static string ResolveSidecarPath(object saveManager, string saveNameOrPath, bool isSave)
-        {
-            try
-            {
-                Type smType = saveManager.GetType();
-                string folderName = (string)(smType.GetField("folderName",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-                    ?.GetValue(null) ?? "Save/");
-
-                // Read activeSaveFileName — the canonical "{slotFolder}/{saveName}"
-                string asf = (string)(smType.GetField("activeSaveFileName",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-                    ?.GetValue(null) ?? "");
-
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                Log($"ResolveSidecarPath ({(isSave ? "SAVE" : "LOAD")}): folderName='{folderName}'  asf='{asf}'  arg='{saveNameOrPath}'");
-
-                if (isSave)
-                {
-                    // SAVE: strip any slot folder from the arg and write to
-                    // a FLAT path (Save/{bareName}.rivers). FF creates a new
-                    // slot folder with a new timestamp on every save, so the
-                    // slot folder in the arg is ephemeral — on reload, asf
-                    // points to a DIFFERENT slot folder. Writing to the flat
-                    // path ensures load always finds it regardless of which
-                    // slot folder FF uses.
-                    if (string.IsNullOrEmpty(saveNameOrPath))
-                    {
-                        Log("  empty save name — cannot write sidecar");
-                        return string.Empty;
-                    }
-                    string saveBare = Path.GetFileName(
-                        saveNameOrPath.Replace('/', Path.DirectorySeparatorChar));
-                    string flatPath = Path.Combine(baseDir, folderName,
-                        saveBare + SIDECAR_EXTENSION)
-                        .Replace('/', Path.DirectorySeparatorChar);
-                    string parent = Path.GetDirectoryName(flatPath) ?? "";
-                    if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
-                    {
-                        Directory.CreateDirectory(parent);
-                        Log($"  Created directory: {parent}");
-                    }
-                    Log($"  → save target (flat): {flatPath}  (arg was '{saveNameOrPath}')");
-                    return flatPath;
-                }
-
-                // LOAD: prefer flat path (what save always writes to), then
-                // fall back to canonical (slot-folder) path. Previous code
-                // checked canonical first, but save writes to flat path only —
-                // a stale sidecar at the canonical path from a previous gen
-                // would be loaded instead of the fresh flat-path sidecar,
-                // causing XZ mismatch between ribbon and carved channel.
-                string identifier = !string.IsNullOrEmpty(asf) ? asf : saveNameOrPath;
-                if (string.IsNullOrEmpty(identifier))
-                {
-                    Log("  empty identifier — cannot resolve sidecar for load");
-                    return string.Empty;
-                }
-                string bareName = Path.GetFileName(identifier.Replace('/', Path.DirectorySeparatorChar));
-                string flatLoad = Path.Combine(baseDir, folderName, bareName + SIDECAR_EXTENSION);
-                if (File.Exists(flatLoad))
-                {
-                    Log($"  → load flat (file exists): {flatLoad}");
-                    return flatLoad;
-                }
-                string canonical = Path.Combine(baseDir, folderName,
-                    identifier + SIDECAR_EXTENSION)
-                    .Replace('/', Path.DirectorySeparatorChar);
-                if (File.Exists(canonical))
-                {
-                    Log($"  → load canonical fallback: {canonical}");
-                    return canonical;
-                }
-                Log($"  → no sidecar found at flat {flatLoad} or canonical {canonical}");
-                return flatLoad; // return flat anyway so caller logs the expected path
-            }
-            catch (Exception ex)
-            {
-                Log($"ResolveSidecarPath exception: {ex.Message}");
-                return string.Empty;
-            }
-        }
-
-        /// <summary>Serialize a RiverData list to the sidecar binary (v3
-        /// format — cps + curves + embedded polygon shapes). Single writer
-        /// for both gen-time live data (converted via
+        /// <summary>Serialize a RiverData list to the sidecar binary (v4
+        /// format — map seed + cps + curves + embedded polygon shapes). Single
+        /// writer for both gen-time live data (converted via
         /// <see cref="ConvertLiveRiversToRiverData"/>) and reload-time
         /// cached data.</summary>
-        private static int WriteSidecar(string path, List<RiverData> rivers)
+        private static int WriteSidecar(string path, List<RiverData> rivers, int seed)
         {
             int totalPoints = 0;
             using (var fs = File.Create(path))
@@ -752,6 +808,7 @@ namespace RiversRestored.Patches
             {
                 bw.Write(SIDECAR_MAGIC);
                 bw.Write(SIDECAR_VERSION);
+                bw.Write(seed);
                 bw.Write(rivers.Count);
                 foreach (var rd in rivers)
                 {
@@ -849,7 +906,7 @@ namespace RiversRestored.Patches
                 var was = waField?.GetValue(gd) as IList;
                 if (was == null) return captured;
 
-                Type? waType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterArea");
+                Type? waType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterArea");
                 if (waType == null) return captured;
                 var fMinX = waType.GetField("minX");
                 var fMinZ = waType.GetField("minZ");
@@ -997,7 +1054,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                Type? smType = AccessTools.TypeByName("SaveManager");
+                Type? smType = TypeCache.Get("SaveManager");
                 if (smType == null) { Log("DumpSaveManager: type not found"); return; }
                 var smInstance = UnityEngine.Object.FindObjectOfType(smType);
                 Log($"===== [SaveManagerDump] type={smType.FullName}  instance={(smInstance != null ? smInstance.GetType().Name : "null")} =====");
@@ -1048,7 +1105,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                Type? smType = AccessTools.TypeByName("SaveManager");
+                Type? smType = TypeCache.Get("SaveManager");
                 if (smType == null) return null;
                 var smInstance = UnityEngine.Object.FindObjectOfType(smType);
 
@@ -1121,97 +1178,6 @@ namespace RiversRestored.Patches
             string r = v.ToString() ?? "";
             if (r.Length > 80) r = r.Substring(0, 80) + "…";
             return r;
-        }
-
-        /// <summary>Try to restore rivers from sidecar onto a live TerrainGenerator.
-        /// Returns true if restoration was attempted (success or fail), false if
-        /// preconditions weren't met and we should retry next frame.</summary>
-        public static bool TryRestore(TerrainGenerator __instance)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(PendingSaveName)) return true; // nothing to do
-
-                // Find SaveManager so we can resolve sidecar path consistently
-                Type? smType = AccessTools.TypeByName("SaveManager");
-                if (smType == null) { Log("TryRestore: SaveManager type missing"); return true; }
-                var smInstance = UnityEngine.Object.FindObjectOfType(smType);
-                if (smInstance == null) return false; // wait for SaveManager to spawn
-
-                string sidecarPath = ResolveSidecarPath(smInstance, PendingSaveName!, isSave: false);
-                if (string.IsNullOrEmpty(sidecarPath) || !File.Exists(sidecarPath))
-                {
-                    Log($"No sidecar at {sidecarPath} — skipping (vanilla save or non-Rivers map).");
-                    return true;
-                }
-
-                // Direct WaterPath spawn — read sidecar (now includes
-                // AnimationCurves at v2) and instantiate visuals at saved
-                // positions. NEVER touches _generationData.rivers, NEVER
-                // re-paints splats, NEVER triggers FF generation. Just
-                // GameObject.Instantiate + WaterPath.SetPoints.
-                var riverData = ReadSidecarRivers(sidecarPath);
-                if (riverData == null || riverData.Count == 0)
-                {
-                    Log("Sidecar empty or unreadable — skipping.");
-                    RestoredThisLoad = true;
-                    return true;
-                }
-                Log($"Read {riverData.Count} rivers from sidecar (sum {riverData.Sum(r => r.Points.Count)} points).");
-                // Diagnostic: dump first cp of first river — agent's secondary
-                // suspect was that pos.y might be 0 in our sidecar, which would
-                // collapse SetPoints' alpha math to zero.
-                if (riverData.Count > 0 && riverData[0].Points.Count > 0)
-                {
-                    var p0 = riverData[0].Points[0];
-                    Log($"  First cp: pos=({p0.Pos.x:F2},{p0.Pos.y:F2},{p0.Pos.z:F2})  height={p0.Height:F2}  width={p0.Width:F2}");
-                    Log($"  Curves[0]: transparency={(riverData[0].TransparencyCurve != null ? "ok" : "null")}  extinction={(riverData[0].ExtinctionCurve != null ? "ok" : "null")}");
-                }
-
-                bool ribbonsEnabled2 = RiversRestoredMod.EnableRibbonAnimation?.Value ?? true;
-                if (ribbonsEnabled2)
-                {
-                    int spawned = SpawnWaterPathsFromSidecar(riverData, __instance);
-                    Log($"Spawned {spawned} WaterPath visual(s).");
-                }
-                else
-                {
-                    Log("EnableRibbonAnimation=false — skipping ribbon respawn (static water plane only).");
-                }
-                RestoredThisLoad = true;
-                return true;
-                #pragma warning disable CS0162 // unreachable
-                int loaded = ReadAndApplySidecar(sidecarPath, __instance);
-                Log($"Restored {loaded} rivers from sidecar.");
-
-                if (loaded > 0)
-                {
-                    // ⚠ DISABLED in v0.1.0: Re-invoking Stage 60 on a loaded
-                    // save corrupts FF's render state — the entire terrain
-                    // mesh disappears (the "void map" bug). Even a single
-                    // invocation is enough to nuke rendering.
-                    //
-                    // For v0.2.0, the right fix is to find FF's WaterPath
-                    // prefab in Resources and Instantiate it directly with
-                    // our saved control points, bypassing Stage 60 entirely.
-                    //
-                    // For now: river data is restored (useful for fishing
-                    // detection later), but water visuals are absent on
-                    // reload. Players must regenerate to see flowing water.
-                    //
-                    // TryReinvokeStage60(__instance); // ← DO NOT UNCOMMENT
-                    Log("Skipping Stage 60 re-invoke (causes void map). Trench preserved; water visual will be missing.");
-                }
-                // Latch — never try again this scene. Reset on scene load.
-                RestoredThisLoad = true;
-                return true;
-                #pragma warning restore CS0162
-            }
-            catch (Exception ex)
-            {
-                Log($"TryRestore exception: {ex}");
-                return true;
-            }
         }
 
         /// <summary>A pure-data record of one control point read from sidecar.</summary>
@@ -1292,23 +1258,27 @@ namespace RiversRestored.Patches
         }
 
         /// <summary>Read sidecar into a pure-data list. Handles v1 (no curves),
-        /// v2 (curves) and v3 (curves + embedded polygons). Returns null on
-        /// read failure.</summary>
+        /// v2 (curves), v3 (curves + embedded polygons) and v4 (v3 + map seed).
+        /// <paramref name="seed"/> is 0 before v4. Returns null on read
+        /// failure.</summary>
         public static System.Collections.Generic.List<RiverData>?
-            ReadSidecarRivers(string path)
+            ReadSidecarRivers(string path, out int seed, out int version)
         {
+            seed = 0;
+            version = 0;
             try
             {
                 using (var fs = File.OpenRead(path))
                 using (var br = new BinaryReader(fs))
                 {
                     int magic = br.ReadInt32();
-                    int version = br.ReadInt32();
+                    version = br.ReadInt32();
                     if (magic != SIDECAR_MAGIC || version < 1 || version > SIDECAR_VERSION)
                     {
                         Log($"ReadSidecarRivers: bad magic/version 0x{magic:X8}/v{version}");
                         return null;
                     }
+                    if (version >= 4) seed = br.ReadInt32();
                     Log($"ReadSidecarRivers: format v{version}");
                     int numRivers = br.ReadInt32();
                     var result = new System.Collections.Generic.List<RiverData>(numRivers);
@@ -1376,13 +1346,13 @@ namespace RiversRestored.Patches
             try
             {
                 // Find type references via reflection (avoids hard dependencies on FF's exact assembly layout)
-                Type? waterPathType = AccessTools.TypeByName("TerrainGen.WaterPath");
-                Type? terrain2Type = AccessTools.TypeByName("LibTerrain2.Terrain2") ?? AccessTools.TypeByName("Terrain2");
-                Type? terrain2BuilderType = AccessTools.TypeByName("Terrain2Builder")
-                                             ?? AccessTools.TypeByName("LibTerrain2.Terrain2Builder");
-                Type? waterPlaneType = AccessTools.TypeByName("WaterPlane")
-                                        ?? AccessTools.TypeByName("TerrainGen.WaterPlane");
-                Type? terrainRiverType = AccessTools.TypeByName("TerrainRiver");
+                Type? waterPathType = TypeCache.Get("TerrainGen.WaterPath");
+                Type? terrain2Type = TypeCache.Get("LibTerrain2.Terrain2") ?? TypeCache.Get("Terrain2");
+                Type? terrain2BuilderType = TypeCache.Get("Terrain2Builder")
+                                             ?? TypeCache.Get("LibTerrain2.Terrain2Builder");
+                Type? waterPlaneType = TypeCache.Get("WaterPlane")
+                                        ?? TypeCache.Get("TerrainGen.WaterPlane");
+                Type? terrainRiverType = TypeCache.Get("TerrainRiver");
                 Type? cpType = terrainRiverType?.GetNestedType("ControlPoint",
                     BindingFlags.Public | BindingFlags.NonPublic);
 
@@ -1572,77 +1542,6 @@ namespace RiversRestored.Patches
             return spawned;
         }
 
-        /// <summary>Read sidecar, allocate new TerrainRiver+ControlPoint instances
-        /// from the binary data, and assign them to _generationData.rivers.</summary>
-        private static int ReadAndApplySidecar(string path, TerrainGenerator __instance)
-        {
-            // Locate the relevant types
-            Type? riverType = AccessTools.TypeByName("TerrainGen.TerrainRiver")
-                              ?? AccessTools.TypeByName("TerrainRiver");
-            if (riverType == null) { Log("ReadAndApplySidecar: TerrainRiver type missing"); return 0; }
-            Type? cpType = riverType.GetNestedType("ControlPoint",
-                BindingFlags.Public | BindingFlags.NonPublic);
-            if (cpType == null) { Log("ReadAndApplySidecar: ControlPoint nested type missing"); return 0; }
-
-            // _generationData.rivers
-            var gdField = __instance.GetType().GetField("_generationData",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            var gd = gdField?.GetValue(__instance);
-            if (gd == null) return 0;
-            var riversField = gd.GetType().GetField("rivers",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            var rivers = riversField?.GetValue(gd) as IList;
-            if (rivers == null) return 0;
-
-            using (var fs = File.OpenRead(path))
-            using (var br = new BinaryReader(fs))
-            {
-                int magic = br.ReadInt32();
-                int version = br.ReadInt32();
-                if (magic != SIDECAR_MAGIC)
-                {
-                    Log($"ReadAndApplySidecar: bad magic 0x{magic:X8}");
-                    return 0;
-                }
-                if (version != SIDECAR_VERSION)
-                {
-                    Log($"ReadAndApplySidecar: unsupported version {version}");
-                    return 0;
-                }
-
-                int numRivers = br.ReadInt32();
-                rivers.Clear();
-                for (int i = 0; i < numRivers; i++)
-                {
-                    int numPts = br.ReadInt32();
-                    var river = Activator.CreateInstance(riverType);
-                    var pointsField = riverType.GetField("points",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-
-                    // Build a List<ControlPoint> of the right type
-                    Type ptListType = typeof(System.Collections.Generic.List<>).MakeGenericType(cpType);
-                    var ptList = (IList)Activator.CreateInstance(ptListType)!;
-
-                    for (int p = 0; p < numPts; p++)
-                    {
-                        float x = br.ReadSingle();
-                        float y = br.ReadSingle();
-                        float z = br.ReadSingle();
-                        float h = br.ReadSingle();
-                        float w = br.ReadSingle();
-                        var cp = Activator.CreateInstance(cpType);
-                        SetVector3(cp!, "pos", new Vector3(x, y, z));
-                        SetFloat(cp!, "height", h);
-                        SetFloat(cp!, "width", w);
-                        ptList.Add(cp);
-                    }
-                    pointsField?.SetValue(river, ptList);
-                    rivers.Add(river);
-                }
-                return numRivers;
-            }
-        }
-
         /// <summary>Build WaterChunk meshes for our river WaterAreas using
         /// Pangu's incremental pattern — call WaterPlane.BuildWaterShared
         /// (private) per river area. Skips vanilla lakes/oceans so we don't
@@ -1682,19 +1581,19 @@ namespace RiversRestored.Patches
                 Transform? seaLayer = tgComp.transform.Find("Sea Layer");
                 if (seaLayer == null) { Log("ForceWaterPlaneRebuild: 'Sea Layer' not found"); return; }
 
-                Type? waterPlaneType = AccessTools.TypeByName("TerrainGen.WaterPlane")
-                                       ?? AccessTools.TypeByName("WaterPlane");
+                Type? waterPlaneType = TypeCache.Get("WaterPlane")
+                                       ?? TypeCache.Get("TerrainGen.WaterPlane");
                 if (waterPlaneType == null) { Log("ForceWaterPlaneRebuild: WaterPlane type missing"); return; }
                 var waterPlane = seaLayer.GetComponent(waterPlaneType);
                 if (waterPlane == null) { Log("ForceWaterPlaneRebuild: WaterPlane component missing"); return; }
 
-                Type? terrain2Type = AccessTools.TypeByName("LibTerrain2.Terrain2")
-                                     ?? AccessTools.TypeByName("Terrain2");
+                Type? terrain2Type = TypeCache.Get("LibTerrain2.Terrain2")
+                                     ?? TypeCache.Get("Terrain2");
                 if (terrain2Type == null) { Log("ForceWaterPlaneRebuild: Terrain2 type missing"); return; }
                 var terrain2 = tgComp.GetComponent(terrain2Type);
                 if (terrain2 == null) { Log("ForceWaterPlaneRebuild: Terrain2 component missing"); return; }
 
-                Type? waterAreaType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterArea");
+                Type? waterAreaType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterArea");
                 if (waterAreaType == null) { Log("ForceWaterPlaneRebuild: WaterArea type missing"); return; }
 
                 var gdField = AccessTools.Field(typeof(TerrainGenerator), "_generationData");
@@ -1707,7 +1606,7 @@ namespace RiversRestored.Patches
 
                 // Pre-call diagnostic: existing WaterChunk count
                 int chunksBefore = waterPlane.GetComponentsInChildren(
-                    AccessTools.TypeByName("WaterChunk") ?? typeof(Component), true)?.Length ?? -1;
+                    TypeCache.Get("WaterChunk") ?? typeof(Component), true)?.Length ?? -1;
 
                 // Resolve the private BuildWaterShared(Terrain2, WaterArea, int) method.
                 MethodInfo? buildWaterSharedMI = waterPlaneType.GetMethod("BuildWaterShared",
@@ -1724,15 +1623,15 @@ namespace RiversRestored.Patches
                 // component and sets metadata. The mesh is built by
                 // chunk.Rebuild(terrain, minX, minZ, maxX, maxZ, points,
                 // shore, edge). Pangu's pattern at line 8787-8799.
-                Type? waterChunkType = AccessTools.TypeByName("TerrainGen.WaterChunk")
-                                       ?? AccessTools.TypeByName("WaterChunk");
+                Type? waterChunkType = TypeCache.Get("WaterChunk")
+                                       ?? TypeCache.Get("TerrainGen.WaterChunk");
                 if (waterChunkType == null)
                 {
                     Log("ForceWaterPlaneRebuild: WaterChunk type not found");
                     return;
                 }
-                Type? waterEdgeArrType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterEdge")?.MakeArrayType();
-                Type pairIntIntArrType = AccessTools.TypeByName("Pair`2")!.MakeGenericType(typeof(int), typeof(int)).MakeArrayType();
+                Type? waterEdgeArrType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterEdge")?.MakeArrayType();
+                Type pairIntIntArrType = TypeCache.Get("Pair`2")!.MakeGenericType(typeof(int), typeof(int)).MakeArrayType();
                 MethodInfo? chunkRebuildMI = waterChunkType.GetMethod("Rebuild",
                     BindingFlags.Public | BindingFlags.Instance,
                     null,
@@ -1841,7 +1740,7 @@ namespace RiversRestored.Patches
                 }
 
                 int chunksAfter = waterPlane.GetComponentsInChildren(
-                    AccessTools.TypeByName("WaterChunk") ?? typeof(Component), true)?.Length ?? -1;
+                    TypeCache.Get("WaterChunk") ?? typeof(Component), true)?.Length ?? -1;
 
                 Log($"ForceWaterPlaneRebuild: chunks {chunksBefore} → {chunksAfter}, " +
                     $"built={built} skippedVanilla={skippedVanilla} skippedNullType={skippedNullType}");
@@ -1851,37 +1750,6 @@ namespace RiversRestored.Patches
                 Exception inner = (ex is TargetInvocationException tie && tie.InnerException != null)
                     ? tie.InnerException : ex;
                 Log($"ForceWaterPlaneRebuild exception: {inner.GetType().Name}: {inner.Message}");
-            }
-        }
-
-        /// <summary>Invoke GenerateAsync_RiverGeometry_Stage60 reflectively.
-        /// We use the same path the original injection used; Stage 60 partial
-        /// execution gets us WaterPath visuals before its carve-pass NRE.</summary>
-        private static void TryReinvokeStage60(TerrainGenerator __instance)
-        {
-            try
-            {
-                var tgType = __instance.GetType();
-                var stage60 = AccessTools.Method(tgType,
-                    "GenerateAsync_RiverGeometry_Stage60", new Type[0]);
-                if (stage60 == null) { Log("TryReinvokeStage60: method not found"); return; }
-                Log(">>> Re-invoking Stage 60 to restore WaterPath visuals…");
-                try
-                {
-                    stage60.Invoke(__instance, null);
-                    Log("<<< Stage 60 restoration completed without exception.");
-                }
-                catch (Exception ex)
-                {
-                    Exception inner = (ex is TargetInvocationException tie && tie.InnerException != null)
-                        ? tie.InnerException : ex;
-                    // Same NRE as during gen — expected. WaterPath should be alive.
-                    Log($"Stage 60 restoration partial (expected NRE on carve pass): {inner.GetType().Name}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Log($"TryReinvokeStage60 exception: {ex.Message}");
             }
         }
 
@@ -1932,28 +1800,6 @@ namespace RiversRestored.Patches
                 return f != null ? (float)f.GetValue(obj) : 0f;
             }
             catch { return 0f; }
-        }
-
-        private static void SetVector3(object obj, string fieldName, Vector3 v)
-        {
-            try
-            {
-                var f = obj.GetType().GetField(fieldName,
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                f?.SetValue(obj, v);
-            }
-            catch { }
-        }
-
-        private static void SetFloat(object obj, string fieldName, float v)
-        {
-            try
-            {
-                var f = obj.GetType().GetField(fieldName,
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                f?.SetValue(obj, v);
-            }
-            catch { }
         }
 
         private static void Log(string msg) => RiversRestoredMod.Log.Msg($"[RR][Persist] {msg}");

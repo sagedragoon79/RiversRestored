@@ -1,5 +1,47 @@
 # Changelog
 
+## v1.8.1 — 2026-11-05
+
+Save fix, performance, and seed codes on saved preview images. No change to how maps look.
+
+### Added
+
+- **Saved preview images show their seed** ([Patches/MapPreviewRenderer.cs](Patches/MapPreviewRenderer.cs), [Patches/PreviewGenWorker.cs](Patches/PreviewGenWorker.cs)). Each PNG in `UserData/RiversRestored/Previews/` has `SEED <code>` stamped in its bottom-left corner, and its file name starts with the seed code. Before, every file was named `map_...`: the old lookup searched the terrain generator, which holds only the decoded terrain seed. The seed now comes from the New Settlement screen, where the preview reads it. The in-game overlay is unchanged; its caption already shows the seed.
+
+### Fixed
+
+- **Autosaves no longer share river and coast data between towns** ([Patches/TownSaveKey.cs](Patches/TownSaveKey.cs), [Patches/RiverPersistence.cs](Patches/RiverPersistence.cs), [Patches/CoastPersistence.cs](Patches/CoastPersistence.cs)). FF names every town's autosaves `AutoSave 1` and `AutoSave 2`, and the sidecars were named after the save, so every town shared `Save/AutoSave 1.rivers`, `Save/AutoSave 1.coast`, and the `2` pair. Loading town A's autosave after town B autosaved restored B's rivers onto A, and A loaded without its sea water (its coast sidecar failed the seed check). A town without a coast also deleted a coastal town's autosave coast sidecar.
+  - Sidecars are now one per town: `Save/{town folder}.rivers` and `.coast`, keyed on the save folder FF reuses for every save of a town (`SaveManager.GameFolder(activeSaveFileName)`, then `lastGameFolder`, as `SaveInternal` does). A town's rivers and coast never change after generation, so one file is right for all of its saves.
+  - The river sidecar is now format v4 and records the map seed; load ignores a file whose seed doesn't match.
+  - Old files are still read. Coast files are seed-checked. River files carry no seed, so one is accepted only when its control points sit in carved channels on the loaded terrain (another town's rivers land on dry ground). A match is copied to the town key immediately.
+  - A new town's first save writes its sidecars a moment later, once FF's save coroutine has created the town's folder.
+  - Writes go through a temp file, so a crash can't leave a truncated sidecar. The river sidecar is written once per session instead of on every autosave.
+
+- **Loading a save after a seed preview could hang forever** ([Patches/StartNewGamePatch.cs](Patches/StartNewGamePatch.cs), [Patches/PreviewGenWorker.cs](Patches/PreviewGenWorker.cs)). A preview that hit its 60 s timeout left its state behind, and only the new-game path cleaned up. Loading a save then took the stale-state branch in `OnSceneWasInitialized`, whose coroutine stop matched scenes by name and killed FF's own terrain generation: the load sat at 0% CPU with no error. Loading a save (Load and Continue) now tears the preview down first, like starting a new game, and every scene-wide preview action only touches the `Map` scene RR itself loaded, never FF's gameplay `Map`.
+
+### Performance
+
+- **Type lookups cached** ([TypeCache.cs](TypeCache.cs)). The HarmonyX 2.10.2 bundled with MelonLoader has no cache in `AccessTools.TypeByName`: each call scans every type in every loaded assembly, about 45 ms in FF. RR made about 90 such calls, including two per frame on the New Settlement screen while the preview showed, about a dozen per save load, and one per autosave. Each name now resolves once.
+- **Main menu after a seed preview** ([Plugin.cs](Plugin.cs), [Patches/WildlifeRiverPatch.cs](Patches/WildlifeRiverPatch.cs), [Patches/PreviewGenWorker.cs](Patches/PreviewGenWorker.cs)). The preview loads the `Map` scene at the menu, and `OnUpdate` then ran its gameplay work there every frame. That section now runs only while the `Frontier` scene is loaded. With **Rivers Don't Block Wildlife** on, the spawn-area repair no longer runs a scene-wide `FindObjectOfType` every frame on the menu and the load screen: it reads `GameManager.Instance.animalManager` and retries twice a second. The per-frame preview "unload watchdog" is gone: it could never fire (reflection can't see `UnitySingleton<T>.Instance` without `FlattenHierarchy`) but paid a full type scan every frame.
+- **New maps** ([Patches/RiverCarver.cs](Patches/RiverCarver.cs)). The carver no longer writes the live terrain when it runs before FF builds it, which is the normal case. FF rewrites every live height from the generator's height data right afterwards (`GenSliced_BuildTerrainGenerated`), so those writes, up to about 2.8 million reflective calls and about 3 s on a Large map, were wasted, and `SmoothHeightsNotify` threw every time. Terrain shape is unchanged. A carve that runs after the build still writes the live terrain.
+- **Generation and preview asset scans** ([Patches/RiverSettingsPatch.cs](Patches/RiverSettingsPatch.cs)). River-endpoint marking and the pond material swap use the generator's own WaterTypes (`waterSettings.lakeTypes` and `oceanType`) instead of `Resources.FindObjectsOfTypeAll`, about 0.4 s per call on every generation and preview. The water-biome scan, which has never found one, runs once per session.
+- **Seed preview** ([Patches/PreviewGenWorker.cs](Patches/PreviewGenWorker.cs), [Patches/PreviewOverlay.cs](Patches/PreviewOverlay.cs), [Patches/MapPreviewRenderer.cs](Patches/MapPreviewRenderer.cs)). Restarts no longer search the scene for the overlay (about 350 ms each) or scan every input field for the seed (about 400 ms). The first preview skips a generator search when no map scene exists. The mineral overlay is removed: minerals don't exist in a preview, so it drew nothing while paying a scene search.
+- **Diagnostics that ran for every player** are now **VerboseDiagnostics** only: the water-settings and pond/lake dumps (about 150 log lines on the first generation), the per-load water-area dump, the caption's raw difficulty line, and the fishing-area line that logged on every placement-ghost move.
+- **Fishing hook** ([Patches/FishingShackPatch.cs](Patches/FishingShackPatch.cs)): the `CreateFishingAreas` postfix checks the cheap conditions first and caches its `id` accessor.
+
+### Changed
+
+- **Fishermen spread out along rivers** ([Patches/FishingShackPatch.cs](Patches/FishingShackPatch.cs)). The duplicated river fishing spots are interleaved, so FF's round-robin hands out different spots in turn instead of the same spot eight times in a row.
+- **Flowing-Water Animation** description: the ribbon costs graphics-card time, not CPU. FF's `WaterPath` has no per-frame script; the flow runs in the shader.
+
+### Removed
+
+- The dead restore path (`TryRestore`, `ReadAndApplySidecar`, `TryReinvokeStage60`) and the old sidecar path resolver.
+
+### Notes
+
+- A pre-1.8.1 autosave whose sidecar another town overwrote now loads without rivers instead of with the wrong ones. The log names the file it skipped and why.
+
 ## v1.8.0 — 2026-09-04
 
 ### Added

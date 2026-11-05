@@ -146,6 +146,21 @@ namespace RiversRestored.Patches
         private int _panelLookupThrottle = 0;
         private const int PANEL_LOOKUP_INTERVAL_FRAMES = 30;
 
+        /// <summary>The single overlay (spawned once, DontDestroyOnLoad). Lets
+        /// PreviewGenWorker reach its coroutine host without a scene-wide
+        /// FindObjectOfType, which cost ~350 ms per call at the menu.</summary>
+        internal static PreviewOverlay? Instance { get; private set; }
+
+        private void Awake()
+        {
+            Instance = this;
+        }
+
+        private void OnDestroy()
+        {
+            if (Instance == this) Instance = null;
+        }
+
         private void Start()
         {
             try
@@ -177,13 +192,8 @@ namespace RiversRestored.Patches
 
             if (!_initialized || _shadowRT == null) return;
 
-            // Pangu-pattern Map-scene unload watchdog. The preview gen runs
-            // tgc.GenSliced_Generate(false) which mutates the live TGC; if
-            // we don't unload the Map scene before gameplay starts, the
-            // load screen hangs. This tick check fires once per frame and
-            // unloads the scene the moment GameManager.terrainManager
-            // becomes available (= user clicked Start, gameplay loading).
-            PreviewGenWorker.TickUnloadWatchdog(this);
+            // (The per-frame Map-scene unload watchdog that used to run here
+            // was removed in v1.8.1; see the note in PreviewGenWorker.)
 
             // Resolve scene FIRST so we can short-circuit work when not on
             // the Start scene. Cheap — single accessor, no allocation.
@@ -842,13 +852,13 @@ namespace RiversRestored.Patches
         }
 
         /// <summary>Read a static property (or its underscored backing
-        /// field) on a type discovered via AccessTools.TypeByName.
+        /// field) on a type discovered via TypeCache.Get.
         /// Returns null on any failure — auto-regen tolerates nulls.</summary>
         private static object? ReadStaticProp(string typeName, string propName, string backingFieldName)
         {
             try
             {
-                var t = AccessTools.TypeByName(typeName);
+                var t = TypeCache.Get(typeName);
                 if (t == null) return null;
                 var p = t.GetProperty(propName, BindingFlags.Public | BindingFlags.Static);
                 if (p != null)
@@ -866,13 +876,13 @@ namespace RiversRestored.Patches
         }
 
         /// <summary>Read an instance property on a singleton type:
-        /// looks up TypeByName(typeName), reads its static instanceProp,
+        /// looks up TypeCache.Get(typeName), reads its static instanceProp,
         /// then reads instance.propName (or backing field).</summary>
         private static object? ReadInstanceProp(string typeName, string instanceProp, string propName, string backingFieldName)
         {
             try
             {
-                var t = AccessTools.TypeByName(typeName);
+                var t = TypeCache.Get(typeName);
                 if (t == null) return null;
                 var instProp = t.GetProperty(instanceProp, BindingFlags.Public | BindingFlags.Static);
                 var inst = instProp?.GetValue(null);
@@ -898,7 +908,7 @@ namespace RiversRestored.Patches
         /// throttled to once per 30 frames; if the cached ref goes
         /// stale (destroyed), next lookup re-scans. This keeps the
         /// hot path to a single property accessor per frame.</summary>
-        private string ReadCachedSeedFieldText()
+        internal string ReadCachedSeedFieldText()
         {
             // Cache hit — fast path.
             if (_seedInputField != null)

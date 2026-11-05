@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using HarmonyLib;
@@ -33,6 +34,13 @@ namespace RiversRestored.Patches
         // bboxes and over-reports water%).
         public static int LastRiverCount = 0;
         public static int LastWaterPct = 0;
+
+        // Seed code of the preview being generated, set by PreviewGenWorker
+        // when it reads the New Settlement seed field. The generator only
+        // holds the decoded terrain seed, and SettingsManager.activeMapSeed
+        // still holds the last game's seed at the menu, so neither can name
+        // the file.
+        public static string PreviewSeedText = "";
 
         // Output dimensions. 768×768 — sweet spot for the 425px in-game
         // overlay panel: sharp without being wasteful. Heightnoise is
@@ -347,14 +355,14 @@ namespace RiversRestored.Patches
                 if (waterAreas != null)
                 {
                     waterAreaCount = waterAreas.Count;
-                    Type? waType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterArea");
+                    Type? waType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterArea");
                     var fMinX = waType?.GetField("minX");
                     var fMinZ = waType?.GetField("minZ");
                     var fMaxX = waType?.GetField("maxX");
                     var fMaxZ = waType?.GetField("maxZ");
                     var fPoints = waType?.GetField("points");
                     var fWaterType = waType?.GetField("waterType");
-                    Type? wtType = AccessTools.TypeByName("TerrainGen.WaterType");
+                    Type? wtType = TypeCache.Get("TerrainGen.WaterType");
                     var fRiverEnd = wtType?.GetField("riverEndPoint");
 
                     if (fMinX != null && fMinZ != null && fMaxX != null && fMaxZ != null)
@@ -605,19 +613,36 @@ namespace RiversRestored.Patches
                     }
                 }
 
-                // ── Resource overlay: minerals (iron/gold/clay/coal/sand/stone) ──
-                // Reads MineralManager.Instance at render time. May be null
-                // or empty if minerals haven't spawned yet (Stage 70+ resource
-                // stage). When that's the case, the overlay is silently
-                // skipped — log line below confirms what's available.
-                int mineralsRendered = DrawMineralOverlay(pixels, hnW, hnH);
-                Log($"Minerals overlay: {mineralsRendered} markers drawn.");
+                // (v1.8.1: the mineral-marker overlay is gone. FF spawns
+                // minerals in InitializeGame, which a preview never runs, so
+                // every render drew 0 markers while still paying a scene-wide
+                // FindObjectOfType for MineralManager.)
 
                 // Encode + write
                 var tex = new Texture2D(OUT_W, OUT_H, TextureFormat.RGBA32, false);
                 tex.SetPixels32(pixels);
                 tex.Apply();
-                byte[] png = ImageConversion.EncodeToPNG(tex);
+
+                // The saved PNG carries the seed code burned into its corner, so
+                // a shared or renamed image still says which map it is. The
+                // in-game overlay texture stays clean: its caption already shows
+                // the seed.
+                string seedStr = ResolveSeedText();
+                byte[] png;
+                if (!string.IsNullOrEmpty(seedStr))
+                {
+                    var stamped = (Color32[])pixels.Clone();
+                    StampLabel(stamped, OUT_W, OUT_H, "SEED " + seedStr);
+                    var pngTex = new Texture2D(OUT_W, OUT_H, TextureFormat.RGBA32, false);
+                    pngTex.SetPixels32(stamped);
+                    pngTex.Apply();
+                    png = ImageConversion.EncodeToPNG(pngTex);
+                    UnityEngine.Object.Destroy(pngTex);
+                }
+                else
+                {
+                    png = ImageConversion.EncodeToPNG(tex);
+                }
 
                 // Hand the texture to the in-game overlay (replaces the prior
                 // one if any). DontDestroy on the overlay GameObject keeps
@@ -635,17 +660,18 @@ namespace RiversRestored.Patches
                 Directory.CreateDirectory(outDir);
 
                 // Filename embeds the gen metadata so screenshots are
-                // self-describing without needing a separate text file or
-                // font rendering on the image. Format:
+                // self-describing without needing a separate text file.
+                // Format:
                 //   <seed>_<preset>_<size>_r<rivers>_w<water>pct_d<RTVT>_<timestamp>.png
                 // Example: "6BCDBA3C462_AlpineValleys_M_r2_w14pct_dRTVT_20260509_140529.png"
+                // (Before v1.8.1 the seed lookup always failed, so every file
+                // was named "map_...".)
                 //
                 // Difficulty letters are RR's caption shorthand:
                 //   P=Pioneer (Easy)  T=Trailblazer (Normal)
                 //   V=Vanquisher (Hard)  X=VeryHard
                 // Order is Resources / Wildlife / Maladies / Raiders,
                 // matching the on-screen caption layout.
-                string seedStr = TryGetSeedString(tg);
                 string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
                 string presetStr = (RiversRestoredMod.RiverPreset?.Value ?? RiverPresetMode.IdyllicValley).ToString();
                 string sizeStr = ReadMapSizeLetter();
@@ -684,104 +710,11 @@ namespace RiversRestored.Patches
 
                 Log($"Wrote preview seed='{seedStr}' ({OUT_W}x{OUT_H}, hn={hnW}x{hnH}, " +
                     $"waterAreas={waterAreaCount} (river={riverAreaCount}), " +
-                    $"painted={waterPainted}, biomeMap={(biomeMap != null ? "yes" : "no")}, " +
-                    $"minerals={mineralsRendered}) → {outPath}");
+                    $"painted={waterPainted}, biomeMap={(biomeMap != null ? "yes" : "no")}) → {outPath}");
             }
             catch (Exception ex)
             {
                 Log($"Render failed ({source}): {ex.Message}");
-            }
-        }
-
-        /// <summary>Find the live MineralManager (if present at render time)
-        /// and rasterize each mineral deposit as a small colored marker on
-        /// the preview. Mineral colors mirror the ff-game-map dev tool palette
-        /// (DataDefines.cpp::mineralColor). Returns the number of markers
-        /// painted; zero usually means minerals haven't spawned yet (resource
-        /// stage runs after our render hook).</summary>
-        private static int DrawMineralOverlay(Color32[] pixels, int hnW, int hnH)
-        {
-            try
-            {
-                Type? mmType = AccessTools.TypeByName("MineralManager")
-                                ?? AccessTools.TypeByName("Mineral.MineralManager");
-                if (mmType == null) return 0;
-
-                var instance = UnityEngine.Object.FindObjectOfType(mmType);
-                if (instance == null) return 0;
-
-                IList? minerals = null;
-                foreach (var name in new[] { "minerals", "Minerals", "_minerals", "mineralList", "allMinerals" })
-                {
-                    var f = mmType.GetField(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                    if (f != null) { minerals = f.GetValue(instance) as IList; if (minerals != null) break; }
-                    var p = mmType.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                    if (p != null) { minerals = p.GetValue(instance) as IList; if (minerals != null) break; }
-                }
-                if (minerals == null || minerals.Count == 0) return 0;
-
-                // Natural mapping — matches the heightmap and water raster.
-                float sxOut = (float)(OUT_W - 1) / (hnW - 1);
-                float szOut = (float)(OUT_H - 1) / (hnH - 1);
-
-                int painted = 0;
-                foreach (var m in minerals)
-                {
-                    if (m == null) continue;
-                    Type mt = m.GetType();
-
-                    Vector3 pos = Vector3.zero;
-                    bool gotPos = false;
-                    var tProp = mt.GetProperty("transform", BindingFlags.Public | BindingFlags.Instance);
-                    if (tProp != null)
-                    {
-                        var tr = tProp.GetValue(m) as Transform;
-                        if (tr != null) { pos = tr.position; gotPos = true; }
-                    }
-                    if (!gotPos)
-                    {
-                        var pField = mt.GetField("position", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        if (pField != null && pField.GetValue(m) is Vector3 v3) { pos = v3; gotPos = true; }
-                    }
-                    if (!gotPos) continue;
-
-                    string typeStr = "";
-                    foreach (var n in new[] { "type", "mineralType", "Type" })
-                    {
-                        var f = mt.GetField(n, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        if (f != null) { var v = f.GetValue(m); if (v != null) { typeStr = v.ToString(); break; } }
-                        var p = mt.GetProperty(n, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        if (p != null) { var v = p.GetValue(m); if (v != null) { typeStr = v.ToString(); break; } }
-                    }
-                    if (string.IsNullOrEmpty(typeStr)) typeStr = mt.Name;
-
-                    Color32 markerColor = MineralTypeToColor(typeStr);
-
-                    const float CELL_SIZE = 5f;
-                    float worldX = pos.x / CELL_SIZE;
-                    float worldZ = pos.z / CELL_SIZE;
-                    if (worldX < 0 || worldX >= hnW || worldZ < 0 || worldZ >= hnH) continue;
-
-                    // Both axes inverted to match heightmap/water raster convention.
-                    int px = Mathf.Clamp((int)((hnW - 1 - worldX) * sxOut), 0, OUT_W - 1);
-                    int py = Mathf.Clamp((int)((hnH - 1 - worldZ) * szOut), 0, OUT_H - 1);
-
-                    // 3×3 dot for visibility.
-                    for (int dy = -1; dy <= 1; dy++)
-                        for (int dx = -1; dx <= 1; dx++)
-                        {
-                            int xx = px + dx, yy = py + dy;
-                            if (xx < 0 || xx >= OUT_W || yy < 0 || yy >= OUT_H) continue;
-                            pixels[yy * OUT_W + xx] = markerColor;
-                        }
-                    painted++;
-                }
-                return painted;
-            }
-            catch (Exception ex)
-            {
-                Log($"DrawMineralOverlay failed: {ex.Message}");
-                return 0;
             }
         }
 
@@ -804,8 +737,8 @@ namespace RiversRestored.Patches
                 var areas = areasField?.GetValue(gd) as IList;
                 if (areas == null || areas.Count == 0) return null;
 
-                Type? taType = AccessTools.TypeByName("TerrainGen.TerrainArea");
-                Type? tpType = AccessTools.TypeByName("TerrainGen.TerrainPoly");
+                Type? taType = TypeCache.Get("TerrainGen.TerrainArea");
+                Type? tpType = TypeCache.Get("TerrainGen.TerrainPoly");
                 if (taType == null || tpType == null) return null;
 
                 var fBiome = taType.GetField("biome",
@@ -817,7 +750,7 @@ namespace RiversRestored.Patches
                     null, new[] { typeof(float), typeof(float) }, null);
                 if (fBiome == null || fPoints == null || miContains == null) return null;
 
-                Type? tbType = AccessTools.TypeByName("TerrainGen.TerrainBiome");
+                Type? tbType = TypeCache.Get("TerrainGen.TerrainBiome");
                 var fEditorColor = tbType?.GetField("editorColor",
                     BindingFlags.Public | BindingFlags.Instance);
                 if (fEditorColor == null) return null;
@@ -983,21 +916,6 @@ namespace RiversRestored.Patches
             return dst;
         }
 
-        /// <summary>Mineral-type-name → color, matching ff-game-map dev tool
-        /// palette. Substring match handles FF reporting type as enum value,
-        /// qualified string, or class name.</summary>
-        private static Color32 MineralTypeToColor(string typeStr)
-        {
-            typeStr = typeStr.ToLowerInvariant();
-            if (typeStr.Contains("iron"))   return new Color32(140, 140, 140, 255);
-            if (typeStr.Contains("gold"))   return new Color32(127, 127, 0, 255);
-            if (typeStr.Contains("coal"))   return new Color32(80, 80, 80, 255);
-            if (typeStr.Contains("clay"))   return new Color32(127, 30, 30, 255);
-            if (typeStr.Contains("sand"))   return new Color32(255, 255, 170, 255);
-            if (typeStr.Contains("stone"))  return new Color32(200, 200, 200, 255);
-            return new Color32(255, 0, 255, 255);  // magenta = unrecognized
-        }
-
         /// <summary>Per-preset RGB multiplier applied to land pixels at the
         /// end of the heightmap loop. Each preset gets a subtle color cast
         /// so the rendered map reads its biome intent at a glance even when
@@ -1137,7 +1055,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var smType = AccessTools.TypeByName("SettingsManager");
+                var smType = TypeCache.Get("SettingsManager");
                 if (smType == null) return "?";
                 object? v = null;
                 try
@@ -1189,7 +1107,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var smType = AccessTools.TypeByName("SettingsManager");
+                var smType = TypeCache.Get("SettingsManager");
                 if (smType == null) return "?";
                 object? val = null;
                 try
@@ -1242,35 +1160,92 @@ namespace RiversRestored.Patches
             catch { return 0; }
         }
 
-        /// <summary>Best-effort: pull a seed string off the generator for the
-        /// filename. If we can't find it, callers fall back to timestamp-only.</summary>
-        private static string TryGetSeedString(TerrainGenerator tg)
-        {
-            try
-            {
-                var seedField = AccessTools.Field(typeof(TerrainGenerator), "currentMapSeed")
-                                 ?? AccessTools.Field(typeof(TerrainGenerator), "_seed")
-                                 ?? AccessTools.Field(typeof(TerrainGenerator), "seed");
-                if (seedField != null)
-                {
-                    var v = seedField.GetValue(tg);
-                    if (v != null) return v.ToString();
-                }
+        /// <summary>The seed code for the image being saved, in FF's uppercase
+        /// hex form. Empty when unknown, which leaves the PNG unlabeled and
+        /// its filename starting with "map".</summary>
+        private static string ResolveSeedText() =>
+            (PreviewSeedText ?? "").Trim().ToUpperInvariant();
 
-                var gd = AccessTools.Field(typeof(TerrainGenerator), "_generationData")?.GetValue(tg);
-                if (gd != null)
+        // 5x7 bitmap glyphs for the label stamped on saved PNGs. One byte
+        // per row, top row first; bit 4 is the leftmost column. Seed codes
+        // are uppercase hex, so 0-9, A-F and the S of "SEED" cover every
+        // character the label can hold.
+        private static readonly Dictionary<char, byte[]> LabelGlyphs = new Dictionary<char, byte[]>
+        {
+            ['0'] = new byte[] { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
+            ['1'] = new byte[] { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
+            ['2'] = new byte[] { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },
+            ['3'] = new byte[] { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E },
+            ['4'] = new byte[] { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
+            ['5'] = new byte[] { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },
+            ['6'] = new byte[] { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },
+            ['7'] = new byte[] { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
+            ['8'] = new byte[] { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
+            ['9'] = new byte[] { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
+            ['A'] = new byte[] { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 },
+            ['B'] = new byte[] { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E },
+            ['C'] = new byte[] { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E },
+            ['D'] = new byte[] { 0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C },
+            ['E'] = new byte[] { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F },
+            ['F'] = new byte[] { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 },
+            ['S'] = new byte[] { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E },
+        };
+
+        private const int LABEL_SCALE = 3;   // each glyph pixel becomes 3x3 (15x21 per glyph)
+        private const int LABEL_MARGIN = 8;  // image edge to box
+        private const int LABEL_PAD = 6;     // box edge to text
+
+        /// <summary>Burn <paramref name="text"/> into the bottom-left corner of
+        /// a bottom-left-origin pixel buffer: white glyphs on a darkened box.
+        /// A character with no glyph draws as a space.</summary>
+        private static void StampLabel(Color32[] px, int w, int h, string text)
+        {
+            const int glyphW = 5, glyphH = 7;
+            int advance = (glyphW + 1) * LABEL_SCALE;
+            int boxX0 = LABEL_MARGIN, boxY0 = LABEL_MARGIN;
+            int boxX1 = Math.Min(w, boxX0 + text.Length * advance - LABEL_SCALE + 2 * LABEL_PAD);
+            int boxY1 = Math.Min(h, boxY0 + glyphH * LABEL_SCALE + 2 * LABEL_PAD);
+
+            // Darken instead of fill, so the map stays faintly visible under
+            // the label.
+            for (int y = boxY0; y < boxY1; y++)
+            {
+                for (int x = boxX0; x < boxX1; x++)
                 {
-                    var sField = gd.GetType().GetField("seed",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                    if (sField != null)
-                    {
-                        var v = sField.GetValue(gd);
-                        if (v != null) return v.ToString();
-                    }
+                    var p = px[y * w + x];
+                    px[y * w + x] = new Color32(
+                        (byte)(p.r * 0.35f), (byte)(p.g * 0.35f), (byte)(p.b * 0.35f), 255);
                 }
             }
-            catch { }
-            return string.Empty;
+
+            var ink = new Color32(255, 255, 255, 255);
+            int penX = boxX0 + LABEL_PAD;
+            int baseY = boxY0 + LABEL_PAD;
+            foreach (char ch in text)
+            {
+                if (LabelGlyphs.TryGetValue(ch, out var rows))
+                {
+                    for (int r = 0; r < glyphH; r++)
+                    {
+                        // Glyph rows run top-down; buffer rows run bottom-up.
+                        int cellY = baseY + (glyphH - 1 - r) * LABEL_SCALE;
+                        for (int c = 0; c < glyphW; c++)
+                        {
+                            if ((rows[r] & (0x10 >> c)) == 0) continue;
+                            int cellX = penX + c * LABEL_SCALE;
+                            for (int dy = 0; dy < LABEL_SCALE; dy++)
+                            {
+                                for (int dx = 0; dx < LABEL_SCALE; dx++)
+                                {
+                                    int x = cellX + dx, y = cellY + dy;
+                                    if (x < w && y < h) px[y * w + x] = ink;
+                                }
+                            }
+                        }
+                    }
+                }
+                penX += advance;
+            }
         }
 
         private static void Log(string msg) =>

@@ -320,61 +320,88 @@ namespace RiversRestored.Patches
                 // Cached on first successful resolution and reused. Pre-cache,
                 // FindObjectOfType ran every frame during the load window
                 // (potentially seconds × 60fps = thousands of scans).
-                if (_cachedTerrainManagerType == null)
-                    _cachedTerrainManagerType = AccessTools.TypeByName("TerrainManagerBase");
-                if (_cachedTerrain2Type == null)
-                    _cachedTerrain2Type = AccessTools.TypeByName("LibTerrain2.Terrain2")
-                                          ?? AccessTools.TypeByName("Terrain2");
-
-                if (_cachedTerrainManagerType == null || _cachedTerrain2Type == null)
+                // v1.8.1: the live terrain is only touched when it's already
+                // built. In the normal case the carve runs from the Stage 40
+                // carrier, BEFORE Terrain2Builder writes the final heightmap,
+                // and GenSliced_BuildTerrainGenerated then rewrites every live
+                // height from heightNoise. The live SetHeight writes were dead
+                // work (up to ~2.8M reflective calls, ~3 s on a Large map) and
+                // SmoothHeightsNotify threw a NullReferenceException every time.
+                // heightNoise and splatMaps writes are what count. Only a carve
+                // that runs after the build (TerrainBuiltThisScene) writes live.
+                bool liveTerrain = RiverPersistence.TerrainBuiltThisScene;
+                UnityEngine.Object? tm = null;
+                UnityEngine.Object? t2 = null;
+                Type? tmType = null;
+                Type? terrain2Type = null;
+                if (liveTerrain)
                 {
-                    Log($"Type not found: TerrainManagerBase={_cachedTerrainManagerType != null} Terrain2={_cachedTerrain2Type != null}");
-                    return;
-                }
+                    if (_cachedTerrainManagerType == null)
+                        _cachedTerrainManagerType = TypeCache.Get("TerrainManagerBase");
+                    if (_cachedTerrain2Type == null)
+                        _cachedTerrain2Type = TypeCache.Get("LibTerrain2.Terrain2")
+                                              ?? TypeCache.Get("Terrain2");
 
-                if (_cachedTerrainManagerInstance == null || _cachedTerrain2Instance == null)
-                {
-                    float now = UnityEngine.Time.unscaledTime;
-                    if (now < _nextTerrainApiScanTime) return;
-                    _nextTerrainApiScanTime = now + 0.5f;
+                    if (_cachedTerrainManagerType == null || _cachedTerrain2Type == null)
+                    {
+                        Log($"Type not found: TerrainManagerBase={_cachedTerrainManagerType != null} Terrain2={_cachedTerrain2Type != null}");
+                        return;
+                    }
 
-                    if (_cachedTerrainManagerInstance == null)
-                        _cachedTerrainManagerInstance = UnityEngine.Object.FindObjectOfType(_cachedTerrainManagerType);
-                    if (_cachedTerrain2Instance == null)
-                        _cachedTerrain2Instance = UnityEngine.Object.FindObjectOfType(_cachedTerrain2Type);
-                }
+                    if (_cachedTerrainManagerInstance == null || _cachedTerrain2Instance == null)
+                    {
+                        // Terrain2, Terrain2Manager and the generator share one
+                        // GameObject; the scene-wide scan is only a fallback.
+                        if (_cachedTerrainManagerInstance == null)
+                            _cachedTerrainManagerInstance = __instance.GetComponent(_cachedTerrainManagerType);
+                        if (_cachedTerrain2Instance == null)
+                            _cachedTerrain2Instance = __instance.GetComponent(_cachedTerrain2Type);
+                    }
+                    if (_cachedTerrainManagerInstance == null || _cachedTerrain2Instance == null)
+                    {
+                        float now = UnityEngine.Time.unscaledTime;
+                        if (now < _nextTerrainApiScanTime) return;
+                        _nextTerrainApiScanTime = now + 0.5f;
 
-                var tm = _cachedTerrainManagerInstance;
-                var t2 = _cachedTerrain2Instance;
-                if (tm == null || t2 == null)
-                {
-                    // Not yet alive — caller (OnUpdate) will retry. Don't
-                    // cache nulls; loop back through FindObjectOfType next frame.
-                    return;
-                }
-                // Local aliases for the cached Type refs (downstream code reads
-                // these freely; keeping the names matches the pre-cache version
-                // so no other edits in this method are required).
-                var tmType = _cachedTerrainManagerType;
-                var terrain2Type = _cachedTerrain2Type;
+                        if (_cachedTerrainManagerInstance == null)
+                            _cachedTerrainManagerInstance = UnityEngine.Object.FindObjectOfType(_cachedTerrainManagerType);
+                        if (_cachedTerrain2Instance == null)
+                            _cachedTerrain2Instance = UnityEngine.Object.FindObjectOfType(_cachedTerrain2Type);
+                    }
 
-                if (!_dumpedAPIShape)
-                {
-                    _dumpedAPIShape = true;
-                    Log($"Found terrain API: TerrainManagerBase={tm.GetType().FullName}  " +
-                        $"Terrain2={t2.GetType().FullName}");
+                    tm = _cachedTerrainManagerInstance;
+                    t2 = _cachedTerrain2Instance;
+                    if (tm == null || t2 == null)
+                    {
+                        // Not yet alive — caller (OnUpdate) will retry. Don't
+                        // cache nulls; loop back through FindObjectOfType next frame.
+                        return;
+                    }
+                    tmType = _cachedTerrainManagerType;
+                    terrain2Type = _cachedTerrain2Type;
+
+                    if (!_dumpedAPIShape)
+                    {
+                        _dumpedAPIShape = true;
+                        Log($"Found terrain API: TerrainManagerBase={tm.GetType().FullName}  " +
+                            $"Terrain2={t2.GetType().FullName}");
+                    }
                 }
 
                 // ── Resolve Terrain2.Data.ControlTextures + Terrain2Control API ──
                 // This is the LIVE splat data (separate from _generationData.splatMaps).
                 // Pangu writes here so its lakes survive save/reload visually.
-                var dataMember = (object?)terrain2Type.GetProperty("Data",
-                                    BindingFlags.Public | BindingFlags.Instance)
-                                 ?? terrain2Type.GetField("Data",
-                                    BindingFlags.Public | BindingFlags.Instance);
+                // Live terrain only (see above).
                 object? terrainData = null;
-                if (dataMember is PropertyInfo dp) terrainData = dp.GetValue(t2);
-                else if (dataMember is FieldInfo df) terrainData = df.GetValue(t2);
+                if (terrain2Type != null && t2 != null)
+                {
+                    var dataMember = (object?)terrain2Type.GetProperty("Data",
+                                        BindingFlags.Public | BindingFlags.Instance)
+                                     ?? terrain2Type.GetField("Data",
+                                        BindingFlags.Public | BindingFlags.Instance);
+                    if (dataMember is PropertyInfo dp) terrainData = dp.GetValue(t2);
+                    else if (dataMember is FieldInfo df) terrainData = df.GetValue(t2);
+                }
 
                 IList? controlTextures = null;
                 int ctSize = 0;
@@ -422,21 +449,30 @@ namespace RiversRestored.Patches
                     Log("===== [TerrainDataDump] end =====");
                 }
 
-                // ── 2) Resolve method handles ────────────────────────────
-                var setHeightMI = tmType.GetMethod("SetHeight",
-                    BindingFlags.Public | BindingFlags.Instance,
-                    null, new[] { typeof(int), typeof(int), typeof(float) }, null);
-                var getHeightMI = tmType.GetMethod("GetHeight",
-                    BindingFlags.Public | BindingFlags.Instance,
-                    null, new[] { typeof(float), typeof(float) }, null);
-                var smoothNotifyMI = terrain2Type.GetMethod("SmoothHeightsNotify",
-                    BindingFlags.Public | BindingFlags.Instance);
-                if (setHeightMI == null || smoothNotifyMI == null)
+                // ── 2) Resolve method handles (live terrain only) ────────
+                MethodInfo? setHeightMI = null;
+                MethodInfo? getHeightMI = null;
+                MethodInfo? smoothNotifyMI = null;
+                if (tmType != null && terrain2Type != null)
                 {
-                    Log($"API methods missing: SetHeight={setHeightMI != null}  " +
-                        $"SmoothHeightsNotify={smoothNotifyMI != null}");
-                    return;
+                    setHeightMI = tmType.GetMethod("SetHeight",
+                        BindingFlags.Public | BindingFlags.Instance,
+                        null, new[] { typeof(int), typeof(int), typeof(float) }, null);
+                    getHeightMI = tmType.GetMethod("GetHeight",
+                        BindingFlags.Public | BindingFlags.Instance,
+                        null, new[] { typeof(float), typeof(float) }, null);
+                    smoothNotifyMI = terrain2Type.GetMethod("SmoothHeightsNotify",
+                        BindingFlags.Public | BindingFlags.Instance);
+                    if (setHeightMI == null || smoothNotifyMI == null)
+                    {
+                        Log($"API methods missing: SetHeight={setHeightMI != null}  " +
+                            $"SmoothHeightsNotify={smoothNotifyMI != null}");
+                        return;
+                    }
                 }
+                Log(liveTerrain
+                    ? "  Terrain already built — writing the live terrain too."
+                    : "  Carving generator data only (FF builds the live terrain from it next).");
 
                 // ── 3) Read mapSettings for coordinate conversion ────────
                 var mapSettingsField = AccessTools.Field(typeof(TerrainGenerator), "mapSettings");
@@ -659,19 +695,23 @@ namespace RiversRestored.Patches
                         Log($"  → Smoothing modified {smoothedCells} cells");
                     }
 
-                    Log($"  → SmoothHeightsNotify rect=[{rMinX},{rMinZ} .. {rMaxX},{rMaxZ}]");
-                    try
+                    // Live terrain only: rebuild the mesh for the edited rect.
+                    if (smoothNotifyMI != null && t2 != null)
                     {
-                        // Pangu calls SmoothHeightsNotify TWICE for lakes (smoothing pass)
-                        smoothNotifyMI.Invoke(t2, new object[] { tm, rMinX, rMinZ, rMaxX, rMaxZ, true });
-                        smoothNotifyMI.Invoke(t2, new object[] { tm, rMinX, rMinZ, rMaxX, rMaxZ, true });
-                        Log("  → SmoothHeightsNotify completed");
-                    }
-                    catch (Exception ex)
-                    {
-                        Exception inner = (ex is TargetInvocationException tie && tie.InnerException != null)
-                            ? tie.InnerException : ex;
-                        Log($"  → SmoothHeightsNotify FAILED: {inner.GetType().Name}: {inner.Message}");
+                        Log($"  → SmoothHeightsNotify rect=[{rMinX},{rMinZ} .. {rMaxX},{rMaxZ}]");
+                        try
+                        {
+                            // Pangu calls SmoothHeightsNotify TWICE for lakes (smoothing pass)
+                            smoothNotifyMI.Invoke(t2, new object[] { tm!, rMinX, rMinZ, rMaxX, rMaxZ, true });
+                            smoothNotifyMI.Invoke(t2, new object[] { tm!, rMinX, rMinZ, rMaxX, rMaxZ, true });
+                            Log("  → SmoothHeightsNotify completed");
+                        }
+                        catch (Exception ex)
+                        {
+                            Exception inner = (ex is TargetInvocationException tie && tie.InnerException != null)
+                                ? tie.InnerException : ex;
+                            Log($"  → SmoothHeightsNotify FAILED: {inner.GetType().Name}: {inner.Message}");
+                        }
                     }
                 }
 
@@ -713,7 +753,7 @@ namespace RiversRestored.Patches
         }
 
         // ── Bresenham line walk + per-step banked footprint ─────────────────
-        private static int BresenhamCarve(MethodInfo setHeightMI, MethodInfo? getHeightMI, object tm,
+        private static int BresenhamCarve(MethodInfo? setHeightMI, MethodInfo? getHeightMI, object? tm,
                                             float[,]? heightNoise, int mapH, int mapW, int mapD,
                                             int x0, int z0, int x1, int z1,
                                             int innerRadius, int outerRadius,
@@ -765,7 +805,7 @@ namespace RiversRestored.Patches
         /// plane covers them → exposed muddy strips beside the river. Pinning
         /// the blend bottom to waterHeight gives matching gen/reload visuals.
         /// </summary>
-        private static int DropDisc(MethodInfo setHeightMI, MethodInfo? getHeightMI, object tm,
+        private static int DropDisc(MethodInfo? setHeightMI, MethodInfo? getHeightMI, object? tm,
                                       float[,]? heightNoise, int mapH, int mapW, int mapD,
                                       int cx, int cz, int innerRadius, int outerRadius,
                                       float trenchHeight, float waterHeight, int hmRes,
@@ -824,7 +864,7 @@ namespace RiversRestored.Patches
                     // Skip if no change (avoid spurious mesh rebuilds)
                     if (h >= origHeight) continue;
 
-                    setHeightMI.Invoke(tm, new object[] { x, z, h });
+                    setHeightMI?.Invoke(tm, new object[] { x, z, h });   // live terrain only (null otherwise)
                     if (heightNoise != null && mapH > 0)
                     {
                         float normalized = h / mapH;
@@ -953,7 +993,7 @@ namespace RiversRestored.Patches
         ///     reload (the saved water-plane polygon doesn't extend to cover
         ///     them, so the carved heightmap stays exposed).
         /// </summary>
-        private static int SmoothBoxBlur(MethodInfo setHeightMI, object tm, float[,] heightNoise,
+        private static int SmoothBoxBlur(MethodInfo? setHeightMI, object? tm, float[,] heightNoise,
                                            int minX, int minZ, int maxX, int maxZ, int hmRes, int mapH,
                                            int passes, float waterNormProtect, float waterNormSurface)
         {
@@ -1010,8 +1050,11 @@ namespace RiversRestored.Patches
                         if (Mathf.Abs(avg - current) < 1e-5f) continue;
 
                         heightNoise[x, z] = avg;
-                        try { setHeightMI.Invoke(tm, new object[] { x, z, avg * mapH }); }
-                        catch { }
+                        if (setHeightMI != null)   // live terrain only
+                        {
+                            try { setHeightMI.Invoke(tm, new object[] { x, z, avg * mapH }); }
+                            catch { }
+                        }
                         passChanged++;
                     }
                 }

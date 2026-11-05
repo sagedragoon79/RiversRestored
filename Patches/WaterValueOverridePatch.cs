@@ -53,8 +53,8 @@ namespace RiversRestored.Patches
             if (_patched) return;
             try
             {
-                Type? tgcType = AccessTools.TypeByName("TerrainGen.TerrainGeneratorController")
-                                ?? AccessTools.TypeByName("TerrainGeneratorController");
+                Type? tgcType = TypeCache.Get("TerrainGen.TerrainGeneratorController")
+                                ?? TypeCache.Get("TerrainGeneratorController");
                 if (tgcType == null)
                 {
                     RiversRestoredMod.Log.Warning($"{PrefixTag} TerrainGeneratorController type not found — patch disabled.");

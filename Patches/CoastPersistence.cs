@@ -15,12 +15,14 @@ namespace RiversRestored.Patches
     /// a save without one is a map generated without the coast and is left
     /// untouched.
     ///
-    /// Path scheme matches the river sidecar: FF creates a new slot folder with a
-    /// fresh timestamp on every save, so the file is written to the flat path
-    /// <c>Save/{saveName}.coast</c>, which load can always find. The sidecar
-    /// carries the map seed and is ignored when it does not match the loading
-    /// map, which protects against a stale file under a reused save name
-    /// (for example "AutoSave 1" from a different settlement).
+    /// Path scheme matches the river sidecar (v1.8.1): one file per town,
+    /// <c>Save/{town folder}.coast</c> (see TownSaveKey). Before 1.8.1 it was
+    /// <c>Save/{saveName}.coast</c>, and every town's "AutoSave 1"/"AutoSave 2"
+    /// shared one file: a coastal town's autosave then failed the seed check
+    /// below and loaded without its sea water, and a non-coast town's autosave
+    /// deleted the coastal town's file. The sidecar carries the map seed and is
+    /// ignored when it does not match the loading map; old flat files are still
+    /// read, seed-checked, and copied to the town key.
     /// </summary>
     internal static class CoastPersistence
     {
@@ -33,6 +35,10 @@ namespace RiversRestored.Patches
         private static bool _loadResolved;
         private static string _loadKey = "";
         private static CoastPlan? _loadPlan;
+
+        // A new town's first save has no town folder yet when our Save postfix
+        // runs (SaveInternal runs later, in FF's save coroutine).
+        private static CoastPlan? _pendingPlan;
 
         public static void Apply(HarmonyLib.Harmony harmony)
         {
@@ -62,28 +68,58 @@ namespace RiversRestored.Patches
             try
             {
                 if (string.IsNullOrEmpty(savedGameFileNameNoExtension)) return;
-                string path = FlatSidecarPath(savedGameFileNameNoExtension);
+                // No coast, no file. Legacy flat files are left alone: under a
+                // shared name like "AutoSave 1" they can belong to another town.
+                if (CurrentPlan == null) return;
 
-                if (CurrentPlan == null)
+                string key = TownSaveKey.Current();
+                if (key.Length == 0)
                 {
-                    // A vanilla map saved under a name that once belonged to a
-                    // coast map must not inherit that coast.
-                    if (File.Exists(path))
-                    {
-                        File.Delete(path);
-                        CoastLog.Msg($"Save: removed stale coast sidecar {path} (this map has no coast).");
-                    }
+                    // A new town's first save: FlushPendingSidecar (OnUpdate)
+                    // writes the file once FF has created the town folder.
+                    _pendingPlan = CurrentPlan;
+                    CoastLog.Msg($"Save '{savedGameFileNameNoExtension}': town folder not created yet — coast sidecar write deferred.");
                     return;
                 }
-
-                string? dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllLines(path, CurrentPlan.ToSidecarLines(RiversRestoredMod.Version));
-                CoastLog.Msg($"Save: coast sidecar written to {path} ({CurrentPlan})");
+                WriteForTown(key, CurrentPlan);
             }
             catch (Exception ex)
             {
                 CoastLog.Error($"SavePostfix failed: {ex}");
+            }
+        }
+
+        /// <summary>Writes a deferred first-save sidecar once FF has created the
+        /// town's save folder. Called every frame from OnUpdate.</summary>
+        public static void FlushPendingSidecar()
+        {
+            if (_pendingPlan == null) return;
+            string key = TownSaveKey.Current();
+            if (key.Length == 0) return;
+            var plan = _pendingPlan;
+            _pendingPlan = null;
+            WriteForTown(key, plan);
+        }
+
+        /// <summary>Scene change: flush a save that finished during the
+        /// transition, then drop anything still waiting.</summary>
+        public static void ResetForSceneLoad()
+        {
+            FlushPendingSidecar();
+            _pendingPlan = null;
+        }
+
+        private static void WriteForTown(string key, CoastPlan plan)
+        {
+            try
+            {
+                string path = TownSaveKey.SidecarPath(key, Extension);
+                TownSaveKey.WriteAtomically(path, tmp => File.WriteAllLines(tmp, plan.ToSidecarLines(RiversRestoredMod.Version)));
+                CoastLog.Msg($"Save: coast sidecar written to {path} ({plan})");
+            }
+            catch (Exception ex)
+            {
+                CoastLog.Error($"Coast sidecar write for town '{key}' failed: {ex}");
             }
         }
 
@@ -108,33 +144,41 @@ namespace RiversRestored.Patches
                     return null;
                 }
 
-                string bare = Path.GetFileName(asf.Replace('/', Path.DirectorySeparatorChar));
-                string flat = FlatSidecarPath(bare);
-                string canonical = Path.Combine(BaseDir, SaveManager.folderName, asf + Extension)
-                    .Replace('/', Path.DirectorySeparatorChar);
-                string? path = File.Exists(flat) ? flat : File.Exists(canonical) ? canonical : null;
-                if (path == null)
+                int seed = tg.terrainSettings.seed;
+                string key = TownSaveKey.FromSavePath(asf);
+                string keyed = key.Length > 0 ? TownSaveKey.SidecarPath(key, Extension) : "";
+                // The town-keyed file first, then the pre-1.8.1 flat files
+                // (bare save name, the town's name, the old canonical path).
+                var candidates = new System.Collections.Generic.List<string>();
+                if (keyed.Length > 0) candidates.Add(keyed);
+                candidates.Add(TownSaveKey.LegacyFlatPath(asf, Extension));
+                if (key.Length > 0) candidates.Add(TownSaveKey.LegacyFlatPath(TownSaveKey.TownName(key), Extension));
+                if (asf.IndexOf('/') >= 0) candidates.Add(TownSaveKey.LegacyCanonicalPath(asf, Extension));
+
+                foreach (string path in candidates)
                 {
-                    CoastLog.Msg($"Load: no coast sidecar for '{bare}'; leaving the map as saved.");
-                    return null;
+                    if (!File.Exists(path)) continue;
+                    CoastPlan? plan = CoastPlan.FromSidecarLines(File.ReadAllLines(path), out string error);
+                    if (plan == null)
+                    {
+                        CoastLog.Warning($"Load: coast sidecar {path} is unreadable ({error}); skipping it.");
+                        continue;
+                    }
+                    if (plan.Seed != seed)
+                    {
+                        CoastLog.Msg($"Load: coast sidecar {path} is for seed {plan.Seed}, this map is seed {seed}; " +
+                                     "skipping it (another town's file).");
+                        continue;
+                    }
+
+                    CoastLog.Msg($"Load: coast sidecar {path} -> {plan}");
+                    if (path != keyed && key.Length > 0) WriteForTown(key, plan);   // migrate a legacy file
+                    _loadPlan = plan;
+                    return plan;
                 }
 
-                CoastPlan? plan = CoastPlan.FromSidecarLines(File.ReadAllLines(path), out string error);
-                if (plan == null)
-                {
-                    CoastLog.Warning($"Load: coast sidecar {path} is unreadable ({error}); leaving the map as saved.");
-                    return null;
-                }
-                if (plan.Seed != tg.terrainSettings.seed)
-                {
-                    CoastLog.Warning($"Load: coast sidecar {path} is for seed {plan.Seed} but this map is seed " +
-                                     $"{tg.terrainSettings.seed}; ignoring it (stale file from another settlement named '{bare}').");
-                    return null;
-                }
-
-                CoastLog.Msg($"Load: coast sidecar {path} -> {plan}");
-                _loadPlan = plan;
-                return plan;
+                CoastLog.Msg($"Load: no coast sidecar for town '{key}' (save '{asf}'); leaving the map as saved.");
+                return null;
             }
             catch (Exception ex)
             {
@@ -143,13 +187,5 @@ namespace RiversRestored.Patches
             }
         }
 
-        private static string BaseDir => AppDomain.CurrentDomain.BaseDirectory;
-
-        private static string FlatSidecarPath(string nameOrPath)
-        {
-            string bare = Path.GetFileName(nameOrPath.Replace('/', Path.DirectorySeparatorChar));
-            return Path.Combine(BaseDir, SaveManager.folderName, bare + Extension)
-                .Replace('/', Path.DirectorySeparatorChar);
-        }
     }
 }

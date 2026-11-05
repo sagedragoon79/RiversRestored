@@ -35,7 +35,7 @@ namespace RiversRestored.Patches
 
             try
             {
-                Type? mtdType = AccessTools.TypeByName("UIStartMenu_MapTypeData");
+                Type? mtdType = TypeCache.Get("UIStartMenu_MapTypeData");
                 if (mtdType == null)
                 {
                     Log("UIStartMenu_MapTypeData type not found.");

@@ -70,7 +70,7 @@ namespace RiversRestored.Patches
             try
             {
                 // ── 1) Tag FishArea IDs at construction time ────────────────
-                Type? fishAreaType = AccessTools.TypeByName("FishArea");
+                Type? fishAreaType = TypeCache.Get("FishArea");
                 if (fishAreaType != null)
                 {
                     // Find the ctor that takes a WaterAreaInfo (there are two
@@ -100,8 +100,8 @@ namespace RiversRestored.Patches
                 }
 
                 // ── 2) Postfix CreateFishingAreas on shack + dock ───────────
-                Type? shackType = AccessTools.TypeByName("FishingShack");
-                Type? dockType = AccessTools.TypeByName("FishingDock");
+                Type? shackType = TypeCache.Get("FishingShack");
+                Type? dockType = TypeCache.Get("FishingDock");
                 if (shackType != null) PatchCreateFishingAreas(harmony, shackType);
                 if (dockType != null) PatchCreateFishingAreas(harmony, dockType);
 
@@ -114,7 +114,7 @@ namespace RiversRestored.Patches
                 //   - how many river FishAreas (riverInfos path) it built
                 // If this loop never fires or aborts early, lakes won't get
                 // FishAreas at all → shack sees zero fishing areas.
-                Type? fmType = AccessTools.TypeByName("FishingManager");
+                Type? fmType = TypeCache.Get("FishingManager");
                 if (fmType != null)
                 {
                     var initMI = fmType.GetMethod("Initialize",
@@ -160,7 +160,7 @@ namespace RiversRestored.Patches
                 // to: the chosen GetFishingAreaWithMostFish().id and the
                 // GetMaxFish it displayed. Auto-fires whenever a shack panel
                 // refreshes (throttled), so no user hotkey needed.
-                Type? widgetType = AccessTools.TypeByName("UIFishingProductivitySubWidget");
+                Type? widgetType = TypeCache.Get("UIFishingProductivitySubWidget");
                 if (widgetType != null)
                 {
                     var updMI = widgetType.GetMethod("UpdateText",
@@ -274,7 +274,7 @@ namespace RiversRestored.Patches
             try
             {
                 // Get GameManager.isLoadedGame
-                Type? gmType = AccessTools.TypeByName("GameManager");
+                Type? gmType = TypeCache.Get("GameManager");
                 if (gmType == null) return;
                 var gmInstance = UnityEngine.Object.FindObjectOfType(gmType);
                 if (gmInstance == null) return;
@@ -372,7 +372,7 @@ namespace RiversRestored.Patches
                     _forcedIsLoadedGameFalse = false;
                     try
                     {
-                        Type? gmType = AccessTools.TypeByName("GameManager");
+                        Type? gmType = TypeCache.Get("GameManager");
                         var gmInstance = gmType != null ? UnityEngine.Object.FindObjectOfType(gmType) : null;
                         if (gmInstance != null)
                         {
@@ -790,9 +790,13 @@ namespace RiversRestored.Patches
         {
             try
             {
-                int multiplier = RiversRestoredMod.GetEffectiveValues().FishingAreaMultiplier;
-                if (multiplier <= 1 || __result == null || __result.Count == 0) return;
+                // Runs on every placement-ghost move and fish-HUD hover, so the
+                // cheap checks go before GetEffectiveValues (pref reads plus a
+                // reflective map-size read).
+                if (__result == null || __result.Count == 0) return;
                 if (RiverFishAreaIds.Count == 0) return;
+                int multiplier = RiversRestoredMod.GetEffectiveValues().FishingAreaMultiplier;
+                if (multiplier <= 1) return;
 
                 // Collect DISTINCT river FishingArea objects by REFERENCE
                 // identity — NOT by water-area id.
@@ -838,14 +842,19 @@ namespace RiversRestored.Patches
                         __result.RemoveAt(i);
                 }
 
-                // Re-add exactly multiplier copies of each unique river area
-                foreach (var area in uniqueRiverAreas)
+                // Re-add exactly multiplier copies of each unique river area,
+                // interleaved (A B C A B C ...). FF hands out fishing spots
+                // round-robin (FishingShack.GetRandomFishingAreaForAgent), so
+                // back-to-back copies (A A A B B B ...) sent fishermen to the
+                // same spot `multiplier` times in a row.
+                for (int n = 0; n < multiplier; n++)
                 {
-                    for (int n = 0; n < multiplier; n++)
+                    foreach (var area in uniqueRiverAreas)
                         __result.Add(area);
                 }
 
-                Log($"River fishing areas: {uniqueRiverAreas.Count} unique × {multiplier} = {uniqueRiverAreas.Count * multiplier} entries (list total: {__result.Count})");
+                if (RiversRestoredMod.VerboseDiagnostics?.Value ?? false)
+                    Log($"River fishing areas: {uniqueRiverAreas.Count} unique × {multiplier} = {uniqueRiverAreas.Count * multiplier} entries (list total: {__result.Count})");
             }
             catch (Exception ex)
             {
@@ -853,18 +862,29 @@ namespace RiversRestored.Patches
             }
         }
 
+        // `id` accessor, resolved once per FishingArea type (it's read twice per
+        // list entry on every CreateFishingAreas call).
+        private static Type? _idOwnerType;
+        private static PropertyInfo? _idProp;
+        private static FieldInfo? _idField;
+
         private static int TryGetFishingAreaId(object fishingArea)
         {
             try
             {
-                var idProp = fishingArea.GetType().GetProperty("id",
-                    BindingFlags.Public | BindingFlags.Instance);
-                if (idProp != null && idProp.PropertyType == typeof(int))
-                    return (int)idProp.GetValue(fishingArea, null);
-                var idField = fishingArea.GetType().GetField("id",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (idField != null && idField.FieldType == typeof(int))
-                    return (int)idField.GetValue(fishingArea);
+                Type t = fishingArea.GetType();
+                if (t != _idOwnerType)
+                {
+                    _idOwnerType = t;
+                    _idProp = t.GetProperty("id", BindingFlags.Public | BindingFlags.Instance);
+                    if (_idProp != null && _idProp.PropertyType != typeof(int)) _idProp = null;
+                    _idField = _idProp == null
+                        ? t.GetField("id", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                        : null;
+                    if (_idField != null && _idField.FieldType != typeof(int)) _idField = null;
+                }
+                if (_idProp != null) return (int)_idProp.GetValue(fishingArea, null);
+                if (_idField != null) return (int)_idField.GetValue(fishingArea);
             }
             catch { }
             return -1;
@@ -900,7 +920,7 @@ namespace RiversRestored.Patches
                 object? shack = shackField?.GetValue(__instance);
                 if (shack == null) { Log("[Panel] UpdateText: fishingShack == null"); return; }
 
-                Type? fmType = AccessTools.TypeByName("FishingManager");
+                Type? fmType = TypeCache.Get("FishingManager");
                 object? fm = fmType != null ? UnityEngine.Object.FindObjectOfType(fmType) : null;
                 var getMaxFishMI = fmType?.GetMethod("GetMaxFish", BindingFlags.Public | BindingFlags.Instance);
                 var getFishCountMI = fmType?.GetMethod("GetFishCount",
@@ -958,7 +978,7 @@ namespace RiversRestored.Patches
                 Log("──────── F10 FISHING STATE DUMP ────────");
 
                 // 1) Find the FishingManager and dump its full fishAreas dict.
-                Type? fmType = AccessTools.TypeByName("FishingManager");
+                Type? fmType = TypeCache.Get("FishingManager");
                 object? fm = fmType != null ? UnityEngine.Object.FindObjectOfType(fmType) : null;
                 if (fm == null) { Log("FishingManager instance not found."); return; }
 
@@ -998,7 +1018,7 @@ namespace RiversRestored.Patches
 
                 // 2) Every FishingShack: dump its tracked fishingAreas + the
                 //    panel's resolved value.
-                Type? shackType = AccessTools.TypeByName("FishingShack");
+                Type? shackType = TypeCache.Get("FishingShack");
                 if (shackType == null) { Log("FishingShack type not found."); return; }
                 var shacks = UnityEngine.Object.FindObjectsOfType(shackType);
                 Log($"FishingShack instances: {shacks.Length}");

@@ -157,7 +157,7 @@ namespace RiversRestored
             Reg("Master", RiversRestoredMod.EnableRibbonAnimation,
                 NewMeta("Flowing-Water Animation",
                     "On = animated ribbon flow. Off = static water surface only " +
-                    "(cheaper, lakes-style; saves CPU/GPU on river-heavy maps).",
+                    "(lakes-style; saves graphics-card time on river-heavy maps, not CPU).",
                     order: 30, visibleWhen: on));
             Reg("Master", RiversRestoredMod.RiverPreferLakeWaterType,
                 NewMeta("Prefer Lake (Blue) Water for Rivers",

@@ -25,7 +25,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                var ssmType = AccessTools.TypeByName("StartSceneManager");
+                var ssmType = TypeCache.Get("StartSceneManager");
                 if (ssmType == null)
                 {
                     MelonLogger.Warning("[RR][StartNewGame] StartSceneManager type not found — patch skipped.");
@@ -45,10 +45,45 @@ namespace RiversRestored.Patches
                     BindingFlags.Static | BindingFlags.NonPublic);
                 harmony.Patch(mi, prefix: new HarmonyMethod(prefix));
                 MelonLogger.Msg("[RR][StartNewGame] Prefix installed on StartSceneManager.StartNewGame.");
+
+                // Loading a save (main-menu Load and Continue) goes through the
+                // private StartGame(SavedGameMetaData, bool), a sibling of
+                // StartNewGame, not a caller of it. Without this prefix a preview
+                // left behind (for example one that hit its 60 s timeout) was
+                // still around when the save loaded; the stale-state branch in
+                // OnSceneWasInitialized then stopped FF's own generation
+                // coroutines and the load hung forever at 0% CPU (2026-10-23).
+                var load = ssmType.GetMethod("StartGame",
+                    BindingFlags.NonPublic | BindingFlags.Instance,
+                    null, new[] { typeof(SavedGameMetaData), typeof(bool) }, null);
+                if (load == null)
+                {
+                    MelonLogger.Warning("[RR][StartGame] StartGame(SavedGameMetaData, bool) not found — load-path cleanup skipped.");
+                    return;
+                }
+                var loadPrefix = typeof(StartNewGamePatch).GetMethod(nameof(LoadPrefix),
+                    BindingFlags.Static | BindingFlags.NonPublic);
+                harmony.Patch(load, prefix: new HarmonyMethod(loadPrefix));
+                MelonLogger.Msg("[RR][StartGame] Prefix installed on StartSceneManager.StartGame (save loads).");
             }
             catch (Exception ex)
             {
                 MelonLogger.Warning($"[RR][StartNewGame] Apply failed: {ex.Message}");
+            }
+        }
+
+        private static void LoadPrefix()
+        {
+            try
+            {
+                if (!PreviewGenWorker.HasPreviewToCancel()) return;
+                MelonLogger.Msg("[RR][StartGame] Loading a save — hard-cancelling preview worker + unloading Map scene.");
+                // Same teardown and reasoning as the new-game Prefix below.
+                PreviewGenWorker.HardCancel(unload: true);
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[RR][StartGame] LoadPrefix failed: {ex.Message}");
             }
         }
 

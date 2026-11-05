@@ -10,7 +10,7 @@
 
 [b]🦌 Wildlife Across Rivers[/b] Optional, off by default: let deer spawn on the far side of a river. Hunting and pathing are unchanged.
 
-[b]🗺 Live Map Preview[/b] With the preview pref on, Advanced Settings shows a biome-colored, contour-shaded render with rivers, lakes, and coast that regenerates as you change size, biome, or seed. Every render is saved as a PNG under [code]UserData/RiversRestored/Previews/[/code] (newest 25 kept). A stalled render shows a timeout message and you can start anyway.
+[b]🗺 Live Map Preview[/b] With the preview pref on, Advanced Settings shows a biome-colored, contour-shaded render with rivers, lakes, and coast that regenerates as you change size, biome, or seed. Every render is saved as a PNG under [code]UserData/RiversRestored/Previews/[/code], named and labeled with its seed (newest 25 kept). A stalled render shows a timeout message and you can start anyway.
 
 [b]🎚 Per-Biome Tuning[/b] Five presets — Idyllic Valley, Lowland Lakes, Arid Highlands, Plains, Alpine Valleys. Enable [code]GranularSettings[/code] for 13 sliders per preset.
 
@@ -26,7 +26,7 @@
 
 [b]Coastal Kingdom test mod:[/b] remove [code]CoastalKingdom.dll[/code]. It's built in from 1.7.0 and must not run alongside.
 
-[b]Heavily modded?[/b] Generate with only Rivers Restored active, save, then re-enable the rest. [hr][/hr] [h2]Performance Notes[/h2] Many rivers plus flow animation can be CPU-heavy: set [code]EnableRibbonAnimation = false[/code] if you see stutter. v1.6.2 fixed the main-menu stutter from earlier versions. On coast maps keep [code]Flow Bias Strength[/code] around 0.1–0.3; higher values flood the low side.
+[b]Heavily modded?[/b] Generate with only Rivers Restored active, save, then re-enable the rest. [hr][/hr] [h2]Performance Notes[/h2] The flowing-water animation runs on your graphics card: if a river-heavy map lowers your frame rate on a weaker GPU, set [code]EnableRibbonAnimation = false[/code]. v1.8.1 speeds up new maps, save loads, and the seed preview, and v1.6.2 fixed the main-menu stutter. On coast maps keep [code]Flow Bias Strength[/code] around 0.1–0.3; higher values flood the low side.
 [hr][/hr]
 [h2]Workshop Collection[/h2]
 [url=https://steamcommunity.com/id/GameDad79/myworkshopfiles/?appid=1044720]🐉 SageDragoon's Workshop[/url]

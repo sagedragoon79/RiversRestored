@@ -1115,10 +1115,10 @@ namespace RiversRestored.Patches
         private static bool ResolveTypes()
         {
             if (_waterAreaType != null) return true;
-            _waterAreaType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterArea");
-            _waterEdgeType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterEdge");
-            _waterTypeType = AccessTools.TypeByName("TerrainGen.WaterType");
-            var pairOpen = AccessTools.TypeByName("Pair`2");
+            _waterAreaType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterArea");
+            _waterEdgeType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterEdge");
+            _waterTypeType = TypeCache.Get("TerrainGen.WaterType");
+            var pairOpen = TypeCache.Get("Pair`2");
             if (pairOpen != null)
                 _pairIntIntType = pairOpen.MakeGenericType(typeof(int), typeof(int));
             if (_waterAreaType == null || _waterEdgeType == null ||

@@ -105,7 +105,7 @@ namespace RiversRestored
 
     public class RiversRestoredMod : MelonMod
     {
-        public const string Version = "1.8.0";
+        public const string Version = "1.8.1";
 
         public static RiversRestoredMod Instance { get; private set; } = null!;
         public static MelonLogger.Instance Log => Instance.LoggerInstance;
@@ -803,9 +803,10 @@ namespace RiversRestored
                              "surface — visible swirling flow effect. " +
                              "When OFF: rivers render as a static green water " +
                              "surface only (like lakes), no flow animation. " +
-                             "Turn OFF if you experience high CPU/GPU load or stutter " +
-                             "on river-heavy maps — the ribbon's per-frame UV " +
-                             "scrolling and per-cp subdivisions can be expensive. " +
+                             "Turn OFF if your graphics card struggles on river-heavy " +
+                             "maps: the ribbon is an extra transparent water layer " +
+                             "over every river, animated on the graphics card. It " +
+                             "costs no CPU time, so it won't fix CPU stutter. " +
                              "Fishing, resource avoidance, save/reload, and the " +
                              "carved riverbed all still work unchanged when this is OFF.");
 
@@ -1316,6 +1317,9 @@ namespace RiversRestored
 
         public override void OnSceneWasLoaded(int buildIndex, string sceneName)
         {
+            // Every assembly that defines a type RR looks up is loaded by now.
+            TypeCache.CacheMisses = true;
+
             // First-scene-load: spawn the preview overlay GameObject. By
             // now Unity has a real scene, so DontDestroyOnLoad works
             // properly and Start() will fire.
@@ -1337,6 +1341,7 @@ namespace RiversRestored
 
             Patches.RiverSettingsPatch.ResetGuard();
             Patches.RiverPersistence.ResetForSceneLoad();
+            Patches.CoastPersistence.ResetForSceneLoad();
             Patches.FishingShackPatch.ResetForSceneLoad();
             Patches.RiverWaterAreaBuilder.ResetForSceneLoad();
             Patches.WildlifeRiverPatch.ResetForSceneLoad();
@@ -1351,6 +1356,7 @@ namespace RiversRestored
             _seenTerrain = false;
             _dumpedSaveManager = false;
             _nextGeneratorScanTime = 0f;
+            _nextSceneCheckTime = 0f;
         }
 
         /// <summary>
@@ -1365,26 +1371,32 @@ namespace RiversRestored
         private bool _dumpedSaveManager = false;
         private float _nextGeneratorScanTime = 0f;
 
-        /// <summary>True when any loaded (or loading) scene is a terrain-bearing
-        /// one — 'Map' (additive: gameplay terrain AND the seed-preview worker's
-        /// copy) or 'Frontier' (gameplay root). Cheap: a name loop over
-        /// SceneManager's scene list, no object scans. Used to gate the
-        /// FindObjectOfType&lt;TerrainGenerator&gt; fallback so it can never run on
-        /// the main menu, where each scan costs 250-320ms and caused visible
-        /// menu jitter.</summary>
-        private static bool AnyTerrainSceneLoaded()
+        /// <summary>True when a scene with this name is in SceneManager's list.
+        /// Checks NAMES across ALL loaded scenes, never the active scene's
+        /// buildIndex (see the history note in OnUpdate).</summary>
+        private static bool SceneLoaded(string name)
         {
             for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
             {
-                var s = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
-                var n = s.name;
-                if (n == "Map" || n == "Frontier") return true;
+                if (UnityEngine.SceneManagement.SceneManager.GetSceneAt(i).name == name) return true;
             }
             return false;
         }
 
+        // 'Frontier' is the gameplay root scene; the menu is 'Start'. Re-checked
+        // four times a second instead of every frame.
+        private bool _gameplaySceneLoaded = false;
+        private float _nextSceneCheckTime = 0f;
+
         public override void OnUpdate()
         {
+            // A new town's first save defers its sidecars until FF creates the
+            // town's save folder (SaveInternal runs in a coroutine after our
+            // Save postfix). Null checks when nothing is waiting. Runs before
+            // the RiversEnabled gate because coasts work with rivers off.
+            Patches.RiverPersistence.FlushPendingSidecar();
+            Patches.CoastPersistence.FlushPendingSidecar();
+
             if (!RiversEnabled.Value) return;
             try
             {
@@ -1401,28 +1413,41 @@ namespace RiversRestored
                     Patches.PathToTownProbe.CheckHotkey();
                 }
 
-                // Prefer the cached generator from hooks. When it's null we may
-                // be on the main menu OR mid-load. The FindObjectOfType fallback
-                // is NOT cheap despite the 0.5s throttle — profiling (FFPerfProbe,
-                // 2026-07-28) measured 250-320ms PER SCAN against the main menu's
-                // vista objects, i.e. two quarter-second stalls every second =
-                // the menu jitter players kept reporting. So the fallback is now
-                // ALSO gated on a terrain-bearing scene actually existing:
-                // 'Map' (additively loaded — gameplay AND our seed-preview
-                // worker's copy) or 'Frontier' (gameplay root). At the pure main
-                // menu neither exists and there is no TerrainGenerator to find,
-                // so we skip entirely. (A prior buildIndex<2 gate wrongly keyed
-                // on the ACTIVE scene — 'Frontier' idx 1, not the additive 'Map'
-                // idx 2 — and killed OnUpdate in-game. Checking scene NAMES
-                // across ALL loaded scenes avoids that failure mode.)
+                // Everything below is gameplay work (wildlife repair, save-load
+                // restore, carve fallback), so it runs only while the gameplay
+                // root scene 'Frontier' is loaded. Before v1.8.1 the menu was
+                // gated only on a terrain-bearing scene existing, and the seed
+                // preview loads 'Map' additively AT THE MENU: once the preview
+                // cached its generator, this section ran every frame there
+                // (the wildlife repair scanned the scene each frame, and a
+                // gracefully finished preview would have let the carver loose
+                // on the preview terrain). The BTS03 postfix resolves the save
+                // name itself, so nothing here is needed before 'Frontier'.
+                // History: a buildIndex<2 gate keyed on the ACTIVE scene
+                // ('Frontier' idx 1, while terrain lives in the additive 'Map'
+                // idx 2) killed OnUpdate in-game. Check NAMES across ALL loaded
+                // scenes, never the active buildIndex.
+                float now = UnityEngine.Time.unscaledTime;
+                if (now >= _nextSceneCheckTime)
+                {
+                    _nextSceneCheckTime = now + 0.25f;
+                    _gameplaySceneLoaded = SceneLoaded("Frontier");
+                }
+                if (!_gameplaySceneLoaded) return;
+
+                // Prefer the cached generator from hooks. The FindObjectOfType
+                // fallback is NOT cheap — profiling (FFPerfProbe, 2026-07-28)
+                // measured 250-320ms PER SCAN — so it's throttled to 0.5s, waits
+                // for the 'Map' scene that holds the generator, and adopts what
+                // it finds so it never has to scan again.
                 var tg = Patches.RiverSettingsPatch.CachedGenerator;
                 if (tg == null)
                 {
-                    float now = UnityEngine.Time.unscaledTime;
                     if (now < _nextGeneratorScanTime) return;
                     _nextGeneratorScanTime = now + 0.5f;
-                    if (!AnyTerrainSceneLoaded()) return;
+                    if (!SceneLoaded("Map")) return;
                     tg = UnityEngine.Object.FindObjectOfType<TerrainGen.TerrainGenerator>();
+                    if (tg != null) Patches.RiverSettingsPatch.AdoptGenerator(tg);
                 }
                 if (tg != null && !_seenGenerator)
                 {

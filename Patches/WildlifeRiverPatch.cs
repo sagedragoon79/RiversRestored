@@ -49,20 +49,28 @@ namespace RiversRestored.Patches
         private static MethodInfo? _doesPathMI;
         private static Type? _floodFillType;
 
+        // Retry throttle for the repair pass while AnimalManager's spawn grid is
+        // still empty. Before v1.8.1 the pass retried EVERY frame with a
+        // scene-wide FindObjectOfType: through the whole load screen and, at the
+        // menu after a seed preview, until Start was clicked.
+        private static float _nextRepairAttempt = 0f;
+        private static FieldInfo? _spawnAreaGridField;
+
         public static void ResetForSceneLoad()
         {
             _inSpawnValidity = false;
             _repairedThisScene = false;
             _inProbe = false;
+            _nextRepairAttempt = 0f;
         }
 
         public static void Apply(HarmonyLib.Harmony harmony)
         {
             try
             {
-                Type? saType = AccessTools.TypeByName("AnimalSpawnArea");
-                Type? pfType = AccessTools.TypeByName("AIPathfinder");
-                Type? ffType = AccessTools.TypeByName("AIPathfinding.AIGridGraph+FloodFillType");
+                Type? saType = TypeCache.Get("AnimalSpawnArea");
+                Type? pfType = TypeCache.Get("AIPathfinder");
+                Type? ffType = TypeCache.Get("AIPathfinding.AIGridGraph+FloodFillType");
                 if (saType == null || pfType == null || ffType == null)
                 {
                     Log($"types missing — AnimalSpawnArea={saType != null} AIPathfinder={pfType != null} FloodFillType={ffType != null}; wildlife bypass disabled.");
@@ -160,19 +168,24 @@ namespace RiversRestored.Patches
         {
             if (_repairedThisScene) return;
             if (!(RiversRestoredMod.RiversDontBlockWildlife?.Value ?? false)) return;
+            float now = Time.unscaledTime;
+            if (now < _nextRepairAttempt) return;
+            _nextRepairAttempt = now + 0.5f;
             try
             {
-                Type? amType = AccessTools.TypeByName("AnimalManager");
-                if (amType == null) { _repairedThisScene = true; return; }
-                var am = UnityEngine.Object.FindObjectOfType(amType);
-                if (am == null) return; // AnimalManager not up yet — retry next frame
+                // Plain static reads: UnitySingleton<T>.Instance has no Find fallback.
+                var gm = UnitySingleton<GameManager>.Instance;
+                if (gm == null) return; // GameManager not up yet — retry shortly
+                var am = gm.animalManager;
+                if (am == null) return; // AnimalManager not up yet — retry shortly
 
-                var gridField = amType.GetField("spawnAreaGrid",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                var grid = gridField?.GetValue(am) as IList;
+                if (_spawnAreaGridField == null)
+                    _spawnAreaGridField = typeof(AnimalManager).GetField("spawnAreaGrid",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var grid = _spawnAreaGridField?.GetValue(am) as IList;
                 if (grid == null || grid.Count == 0) return; // not populated yet — retry
 
-                Type? saType = AccessTools.TypeByName("AnimalSpawnArea");
+                Type? saType = TypeCache.Get("AnimalSpawnArea");
                 if (saType == null) { _repairedThisScene = true; return; }
                 var inUseProp = saType.GetProperty("inUse",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);

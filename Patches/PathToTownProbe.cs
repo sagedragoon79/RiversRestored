@@ -164,13 +164,13 @@ namespace RiversRestored.Patches
             _resolved = true;
             try
             {
-                _gmType = AccessTools.TypeByName("GameManager");
+                _gmType = TypeCache.Get("GameManager");
                 _aiPathfinderField = _gmType?.GetField("aiPathfinder",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
 
-                Type? aiPathfinderType = AccessTools.TypeByName("AIPathfinder")
+                Type? aiPathfinderType = TypeCache.Get("AIPathfinder")
                     ?? _aiPathfinderField?.FieldType;
-                _floodFillEnumType = AccessTools.TypeByName("AIPathfinding.AIGridGraph+FloodFillType");
+                _floodFillEnumType = TypeCache.Get("AIPathfinding.AIGridGraph+FloodFillType");
 
                 if (aiPathfinderType == null || _floodFillEnumType == null)
                 {
@@ -191,7 +191,7 @@ namespace RiversRestored.Patches
                 }
 
                 // Cursor helper (optional)
-                _inputManagerType = AccessTools.TypeByName("InputManager");
+                _inputManagerType = TypeCache.Get("InputManager");
                 _cursorPosMI = _inputManagerType?.GetMethod("GetTerrainPositionUnderCursor",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
                     null, Type.EmptyTypes, null);
@@ -200,14 +200,14 @@ namespace RiversRestored.Patches
                 _gridGraphField = aiPathfinderType.GetField("gridGraph",
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 Type? gridGraphType = _gridGraphField?.FieldType
-                    ?? AccessTools.TypeByName("AIPathfinding.AIGridGraph");
+                    ?? TypeCache.Get("AIPathfinding.AIGridGraph");
                 if (gridGraphType != null)
                 {
                     _nodeFromWorldMI = gridGraphType.GetMethod("NodeFromWorldPosition",
                         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
                         null, new[] { typeof(Vector3), typeof(bool) }, null);
-                    Type? nodeType = AccessTools.TypeByName("AIPathfinding.AIGridNode")
-                        ?? AccessTools.TypeByName("AIGridNode");
+                    Type? nodeType = TypeCache.Get("AIPathfinding.AIGridNode")
+                        ?? TypeCache.Get("AIGridNode");
                     if (nodeType != null)
                         _getAreaForNodeMI = gridGraphType.GetMethod("GetAreaForNode",
                             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,

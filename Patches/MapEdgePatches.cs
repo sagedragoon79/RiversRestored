@@ -29,7 +29,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                Type? pgi = AccessTools.TypeByName("PreGameInitializer");
+                Type? pgi = TypeCache.Get("PreGameInitializer");
                 if (pgi == null)
                 {
                     CoastLog.Warning("PreGameInitializer not found; playable inset stays vanilla.");

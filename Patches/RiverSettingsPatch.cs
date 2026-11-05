@@ -30,6 +30,11 @@ namespace RiversRestored.Patches
         // reference whenever a hook fires — Stage 38 carrier is reliable.
         public static TerrainGenerator? CachedGenerator { get; private set; }
 
+        /// <summary>Lets OnUpdate's fallback scan hand over the generator it
+        /// found, so it doesn't scan again. DoOverride assigns the same
+        /// instance when its hooks fire.</summary>
+        internal static void AdoptGenerator(TerrainGenerator tg) => CachedGenerator = tg;
+
         // ── Option 2: stage-injection guards ──────────────────────────────
         // The sliced runtime pipeline (GenSliced_*) skips the river stages
         // entirely. We re-introduce them by piggy-backing on adjacent stages
@@ -54,7 +59,7 @@ namespace RiversRestored.Patches
 
         public static void Apply(HarmonyLib.Harmony harmony)
         {
-            Type tgType = AccessTools.TypeByName("TerrainGen.TerrainGenerator");
+            Type tgType = TypeCache.Get("TerrainGen.TerrainGenerator");
             if (tgType == null)
             {
                 RiversRestoredMod.Log.Error(
@@ -352,7 +357,7 @@ namespace RiversRestored.Patches
 
                 int total = was.Count;
                 int ours = 0;
-                Type? waType = AccessTools.TypeByName("TerrainGen.TerrainGenerator+WaterArea");
+                Type? waType = TypeCache.Get("TerrainGen.TerrainGenerator+WaterArea");
                 var fMinX = waType?.GetField("minX");
                 var fMinZ = waType?.GetField("minZ");
                 var fMaxX = waType?.GetField("maxX");
@@ -976,15 +981,16 @@ namespace RiversRestored.Patches
 
                 // ── Mark WaterTypes as valid river endpoints (necessary but not sufficient) ──
                 if (RiversRestoredMod.MarkWaterTypesAsRiverEnd.Value)
-                    MarkAllWaterTypesAsRiverEnd();
+                    MarkAllWaterTypesAsRiverEnd(__instance);
 
                 // ── One-shot Pond-vs-LakeSmall diagnostic dump ─────────────
-                // Always fires once per process to expose every visual-affecting
-                // field difference between the two WaterTypes. Used to identify
-                // why PondUseLakeMaterial's material swap alone doesn't fully
-                // recolor ponds — there are likely other fields (color, depth-fog,
-                // shoreline tint) that need swapping too.
-                DumpPondVsLakeFields();
+                // Exposes every visual-affecting field difference between the
+                // two WaterTypes (why PondUseLakeMaterial's material swap alone
+                // doesn't fully recolor ponds). VerboseDiagnostics only since
+                // v1.8.1: it scans every WaterType asset (~0.4 s) and logs a
+                // long field diff.
+                if (RiversRestoredMod.VerboseDiagnostics?.Value ?? false)
+                    DumpPondVsLakeFields();
 
                 // ── Optional: swap Pond's visual material for LakeSmall's ──
                 // Targeted "always-blue water" hack. Pond classification still
@@ -992,17 +998,15 @@ namespace RiversRestored.Patches
                 // the rendering material is replaced so they look like lakes.
                 // Side-effects on every Pond in the game session, not just RR.
                 if (RiversRestoredMod.PondUseLakeMaterial?.Value ?? false)
-                    SwapPondToLakeMaterial();
+                    SwapPondToLakeMaterial(__instance);
 
                 // ── One-shot water/terrain settings dump ──────────────────
                 // Reflection-walks every field on waterSettings, riverSettings,
                 // baseSettings, mapSettings, biomeSettings, and per-WaterType
-                // SO. Output supports the WATER_LEVERS.md doc effort — once
-                // we capture a dump from a real gen, sections 2-4 can be
-                // populated with concrete field lists and types. Always-on
-                // (not gated by VerboseDiagnostics) so a single fresh gen
-                // captures the data without requiring config changes.
-                DumpWaterSettings(__instance);
+                // SO (the WATER_LEVERS.md capture). VerboseDiagnostics only
+                // since v1.8.1: ~140 log lines on every player's first gen.
+                if (RiversRestoredMod.VerboseDiagnostics?.Value ?? false)
+                    DumpWaterSettings(__instance);
 
                 // ── Diagnostic: force terrainType = Coastline ─────────────
                 if (RiversRestoredMod.ForceCoastlineTerrain.Value)
@@ -1082,7 +1086,7 @@ namespace RiversRestored.Patches
         {
             try
             {
-                Type tgcType = AccessTools.TypeByName("TerrainGeneratorController");
+                Type tgcType = TypeCache.Get("TerrainGeneratorController");
                 if (tgcType == null) return;
 
                 var tgc = UnityEngine.Object.FindObjectOfType(tgcType);
@@ -1129,11 +1133,11 @@ namespace RiversRestored.Patches
         /// WaterType has the flag — that's why setting numRivers alone
         /// produces zero rivers.
         /// </summary>
-        private static void MarkAllWaterTypesAsRiverEnd()
+        private static void MarkAllWaterTypesAsRiverEnd(TerrainGenerator tg)
         {
             try
             {
-                Type wtType = AccessTools.TypeByName("TerrainGen.WaterType");
+                Type wtType = TypeCache.Get("TerrainGen.WaterType");
                 if (wtType == null)
                 {
                     RiversRestoredMod.Log.Warning(
@@ -1141,11 +1145,9 @@ namespace RiversRestored.Patches
                     return;
                 }
 
-                // Resources.FindObjectsOfTypeAll loads ALL ScriptableObjects of
-                // a given type (including assets loaded from bundles, not just
-                // ones referenced from the scene). This covers every WaterType
-                // the game has shipped.
-                var allWaterTypes = UnityEngine.Resources.FindObjectsOfTypeAll(wtType);
+                // The generator's own WaterTypes — the only ones it classifies
+                // water areas with, so the only ones the river validator checks.
+                var allWaterTypes = GeneratorWaterTypes(tg, wtType);
                 if (allWaterTypes == null || allWaterTypes.Length == 0)
                 {
                     RiversRestoredMod.Log.Warning(
@@ -1191,6 +1193,23 @@ namespace RiversRestored.Patches
             }
         }
 
+        /// <summary>The generator's own WaterTypes: waterSettings.lakeTypes
+        /// (Pond, LakeSmall, LakeLarge) plus oceanType. Before v1.8.1 every
+        /// caller ran Resources.FindObjectsOfTypeAll instead, 0.35-0.49 s per
+        /// call, on every generation and every seed preview. The scan stays
+        /// as a fallback for a generator without water settings.</summary>
+        private static UnityEngine.Object[] GeneratorWaterTypes(TerrainGenerator? tg, Type wtType)
+        {
+            var list = new System.Collections.Generic.List<UnityEngine.Object>();
+            var ws = tg != null ? tg.waterSettings : null;
+            if (ws?.lakeTypes != null)
+                foreach (var lt in ws.lakeTypes)
+                    if (lt != null && !list.Contains(lt)) list.Add(lt);
+            if (ws?.oceanType != null && !list.Contains(ws.oceanType)) list.Add(ws.oceanType);
+            if (list.Count > 0) return list.ToArray();
+            return UnityEngine.Resources.FindObjectsOfTypeAll(wtType);
+        }
+
         // Tracks whether we've already swapped Pond's material to Lake's
         // for this game session. WaterType is a ScriptableObject — once
         // swapped, the change persists for the rest of the process. No
@@ -1212,7 +1231,7 @@ namespace RiversRestored.Patches
             if (_pondVsLakeDumped) return;
             try
             {
-                Type wtType = AccessTools.TypeByName("TerrainGen.WaterType");
+                Type wtType = TypeCache.Get("TerrainGen.WaterType");
                 if (wtType == null) return;
                 var allWaterTypes = UnityEngine.Resources.FindObjectsOfTypeAll(wtType);
                 if (allWaterTypes == null) return;
@@ -1303,19 +1322,19 @@ namespace RiversRestored.Patches
         /// material so the user never sees green pond water. Idempotent —
         /// runs once per process. Side-effects every Pond water body in the
         /// game session, not just RR-tracked rivers.</summary>
-        private static void SwapPondToLakeMaterial()
+        private static void SwapPondToLakeMaterial(TerrainGenerator tg)
         {
             if (_pondMaterialSwapped) return;
             try
             {
-                Type wtType = AccessTools.TypeByName("TerrainGen.WaterType");
+                Type wtType = TypeCache.Get("TerrainGen.WaterType");
                 if (wtType == null)
                 {
                     RiversRestoredMod.Log.Warning("[RR][PondSwap] WaterType type not found.");
                     return;
                 }
 
-                var allWaterTypes = UnityEngine.Resources.FindObjectsOfTypeAll(wtType);
+                var allWaterTypes = GeneratorWaterTypes(tg, wtType);
                 if (allWaterTypes == null || allWaterTypes.Length == 0)
                 {
                     RiversRestoredMod.Log.Warning("[RR][PondSwap] No WaterType assets found.");
@@ -1675,7 +1694,7 @@ namespace RiversRestored.Patches
             _dumpedBiomes = true;
             try
             {
-                Type? biomeType = AccessTools.TypeByName("TerrainGen.TerrainBiome");
+                Type? biomeType = TypeCache.Get("TerrainGen.TerrainBiome");
                 if (biomeType == null)
                 {
                     RiversRestoredMod.Log.Warning("[RR] [BiomeDump] TerrainGen.TerrainBiome type not found");
@@ -1956,6 +1975,9 @@ namespace RiversRestored.Patches
         /// field/property called `isWater` (or similar) being true, OR a
         /// name containing "Water" (case-insensitive).
         /// </summary>
+        private static bool _waterBiomeScanDone = false;
+        private static UnityEngine.Object? _waterBiomeScanResult;
+
         private static object? FindWaterBiome(TerrainGenerator __instance, Type tgType)
         {
             try
@@ -1980,8 +2002,19 @@ namespace RiversRestored.Patches
                     }
                 }
 
-                // Second: scan all loaded TerrainBiome ScriptableObjects
-                Type? biomeType = AccessTools.TypeByName("TerrainGen.TerrainBiome");
+                // Second: scan all loaded TerrainBiome ScriptableObjects. The
+                // scan costs ~0.4 s and has missed in every logged gen (the
+                // caller then falls back to defaultBiome), so its result is
+                // kept for the process (v1.8.1) and only redone if a found
+                // biome has since been unloaded.
+                // A genuine miss is a null reference; a found biome Unity has
+                // since destroyed compares == null through Unity's operator.
+                if (_waterBiomeScanDone &&
+                    (ReferenceEquals(_waterBiomeScanResult, null) || _waterBiomeScanResult != null))
+                    return _waterBiomeScanResult;
+                _waterBiomeScanDone = true;
+                _waterBiomeScanResult = null;
+                Type? biomeType = TypeCache.Get("TerrainGen.TerrainBiome");
                 if (biomeType != null)
                 {
                     var all = UnityEngine.Resources.FindObjectsOfTypeAll(biomeType);
@@ -1989,7 +2022,7 @@ namespace RiversRestored.Patches
                     {
                         foreach (var b in all)
                         {
-                            if (LooksLikeWaterBiome(b)) return b;
+                            if (LooksLikeWaterBiome(b)) { _waterBiomeScanResult = b; return b; }
                         }
                     }
                 }
