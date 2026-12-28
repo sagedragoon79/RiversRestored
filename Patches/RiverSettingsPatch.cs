@@ -882,6 +882,21 @@ namespace RiversRestored.Patches
                     return;
                 }
 
+                // Fresh generation starting — reset the stage-injection guards
+                // so InjectStage38Postfix / InjectStage60Postfix will fire
+                // exactly once per map gen. This runs on EVERY gen entry
+                // (including Pangu-style seed previews that don't change
+                // riverSettings between rolls); without this reset the
+                // guards persist from the previous gen and subsequent
+                // injections get skipped with "Stage38 already ran this gen".
+                // Reset FIRST: on FF 1.2 the riverSettings read below threw on
+                // every gen (numRivers was removed), which skipped this reset
+                // and left every later preview without Stage 38.
+                _stage38AlreadyRanThisGen = false;
+                _stage60AlreadyRanThisGen = false;
+                MapPreviewRenderer.RenderedThisGen = false;
+                RiverCarver.ResetGuard();
+
                 // RiverSettings is a NESTED value type on TerrainGenerator.
                 // Reading __instance.riverSettings gives us a COPY. Writes to
                 // its fields modify that copy, NOT the original. We must
@@ -907,13 +922,23 @@ namespace RiversRestored.Patches
                 Type rsType = rsBox.GetType();
                 bool isStruct = rsType.IsValueType;
 
-                // Read current values
-                int curNumRivers = (int)rsType.GetField("numRivers").GetValue(rsBox);
-                int curMinPoints = (int)rsType.GetField("minPoints").GetValue(rsBox);
-                int curMinWidth = (int)rsType.GetField("minWidth").GetValue(rsBox);
-                int curMaxWidth = (int)rsType.GetField("maxWidth").GetValue(rsBox);
-                float curMinDepth = (float)rsType.GetField("minDepth").GetValue(rsBox);
-                float curMaxDepth = (float)rsType.GetField("maxDepth").GetValue(rsBox);
+                // FF 1.1 keeps the river count in riverSettings.numRivers. FF 1.2
+                // removed that field: the count comes from
+                // TerrainGenerator.GetNumRivers(), which Ff12Rivers answers with
+                // the same setting. Every other field below exists in both.
+                FieldInfo? fNumRivers = rsType.GetField("numRivers");
+                FieldInfo? fMinPoints = rsType.GetField("minPoints");
+                FieldInfo? fMinWidth = rsType.GetField("minWidth");
+                FieldInfo? fMaxWidth = rsType.GetField("maxWidth");
+                FieldInfo? fMinDepth = rsType.GetField("minDepth");
+                FieldInfo? fMaxDepth = rsType.GetField("maxDepth");
+                if (fMinPoints == null || fMinWidth == null || fMaxWidth == null ||
+                    fMinDepth == null || fMaxDepth == null)
+                {
+                    RiversRestoredMod.Log.Warning(
+                        $"[RR] {firedFrom}: riverSettings lacks a field RR sets — river shape left at game defaults.");
+                    return;
+                }
 
                 // Compute what we WANT — preset values for NumRivers / MinPoints
                 // / MinWidth / MaxWidth (per-biome ribbon width). Depth fields
@@ -921,6 +946,15 @@ namespace RiversRestored.Patches
                 // controls; we keep individual cfg behavior for those.
                 var effective = RiversRestoredMod.GetEffectiveValues();
                 int wantNumRivers = effective.NumRivers;
+
+                // Read current values
+                int curNumRivers = fNumRivers != null ? (int)fNumRivers.GetValue(rsBox) : wantNumRivers;
+                int curMinPoints = (int)fMinPoints.GetValue(rsBox);
+                int curMinWidth = (int)fMinWidth.GetValue(rsBox);
+                int curMaxWidth = (int)fMaxWidth.GetValue(rsBox);
+                float curMinDepth = (float)fMinDepth.GetValue(rsBox);
+                float curMaxDepth = (float)fMaxDepth.GetValue(rsBox);
+
                 int wantMinPoints = effective.MinPoints > 0 ? effective.MinPoints : curMinPoints;
                 int wantMinWidth = effective.MinWidth > 0 ? effective.MinWidth : curMinWidth;
                 int wantMaxWidth = effective.MaxWidth > 0 ? effective.MaxWidth : curMaxWidth;
@@ -928,18 +962,6 @@ namespace RiversRestored.Patches
                     ? RiversRestoredMod.MinDepth.Value : curMinDepth;
                 float wantMaxDepth = RiversRestoredMod.MaxDepth.Value >= 0f
                     ? RiversRestoredMod.MaxDepth.Value : curMaxDepth;
-
-                // Fresh generation starting — reset the stage-injection guards
-                // so InjectStage38Postfix / InjectStage60Postfix will fire
-                // exactly once per map gen. This runs on EVERY gen entry
-                // (including Pangu-style seed previews that don't change
-                // riverSettings between rolls); without this reset the
-                // guards persist from the previous gen and subsequent
-                // injections get skipped with "Stage38 already ran this gen".
-                _stage38AlreadyRanThisGen = false;
-                _stage60AlreadyRanThisGen = false;
-                MapPreviewRenderer.RenderedThisGen = false;
-                RiverCarver.ResetGuard();
 
                 // Already matches? Silent no-op for the riverSettings mutation
                 // (guards above already reset, so re-previews work).
@@ -953,18 +975,19 @@ namespace RiversRestored.Patches
                     return;
                 }
 
+                string numLabel = fNumRivers != null ? curNumRivers.ToString() : "(GetNumRivers)";
                 RiversRestoredMod.Log.Msg(
-                    $"[RR] {firedFrom}  Pre:  numRivers={curNumRivers}  minPoints={curMinPoints}  " +
+                    $"[RR] {firedFrom}  Pre:  numRivers={numLabel}  minPoints={curMinPoints}  " +
                     $"width={curMinWidth}-{curMaxWidth}  depth={curMinDepth:F2}-{curMaxDepth:F2}  " +
                     $"isValueType={isStruct}");
 
                 // Mutate the box
-                rsType.GetField("numRivers").SetValue(rsBox, wantNumRivers);
-                rsType.GetField("minPoints").SetValue(rsBox, wantMinPoints);
-                rsType.GetField("minWidth").SetValue(rsBox, wantMinWidth);
-                rsType.GetField("maxWidth").SetValue(rsBox, wantMaxWidth);
-                rsType.GetField("minDepth").SetValue(rsBox, wantMinDepth);
-                rsType.GetField("maxDepth").SetValue(rsBox, wantMaxDepth);
+                fNumRivers?.SetValue(rsBox, wantNumRivers);
+                fMinPoints.SetValue(rsBox, wantMinPoints);
+                fMinWidth.SetValue(rsBox, wantMinWidth);
+                fMaxWidth.SetValue(rsBox, wantMaxWidth);
+                fMinDepth.SetValue(rsBox, wantMinDepth);
+                fMaxDepth.SetValue(rsBox, wantMaxDepth);
 
                 // CRITICAL: write the box back to the parent field. For
                 // structs this commits the change; for classes it's a no-op
@@ -973,11 +996,12 @@ namespace RiversRestored.Patches
 
                 // Verify the write actually persisted (struct edge cases)
                 object verifyBox = rsField.GetValue(__instance);
-                int verifyNum = (int)rsType.GetField("numRivers").GetValue(verifyBox);
+                int verifyPoints = (int)fMinPoints.GetValue(verifyBox);
 
                 RiversRestoredMod.Log.Msg(
-                    $"[RR] {firedFrom}  Post: numRivers={verifyNum}  " +
-                    $"(wanted {wantNumRivers}, persistent={(verifyNum == wantNumRivers)})");
+                    $"[RR] {firedFrom}  Post: numRivers={(fNumRivers != null ? (int)fNumRivers.GetValue(verifyBox) : wantNumRivers)}" +
+                    $"{(fNumRivers == null ? " (via GetNumRivers)" : "")}  minPoints={verifyPoints}  " +
+                    $"(persistent={(verifyPoints == wantMinPoints)})");
 
                 // ── Mark WaterTypes as valid river endpoints (necessary but not sufficient) ──
                 if (RiversRestoredMod.MarkWaterTypesAsRiverEnd.Value)

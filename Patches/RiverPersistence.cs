@@ -97,6 +97,7 @@ namespace RiversRestored.Patches
             PendingSaveName = null;
             RestoredThisLoad = false;
             CachedSidecarData = null;
+            Ff12Rivers.ResetForSceneLoad();
         }
 
         /// <summary>Writes a deferred first-save sidecar once FF has created the
@@ -328,13 +329,20 @@ namespace RiversRestored.Patches
             TerrainBuiltThisScene = true;
             try
             {
+                // Only RR's rivers sit at the flat water height. FF 1.2 generates
+                // its own rivers on the Riverlands theme when RR rivers are off;
+                // those follow the terrain down and must keep their heights.
+                if (!(RiversRestoredMod.RiversEnabled?.Value ?? false)) return;
+
                 var tgType = TypeCache.Get("TerrainGen.TerrainGenerator");
                 if (tgType == null) return;
                 var tgComp = __instance.GetComponent(tgType);
                 var tg = tgComp as TerrainGenerator ?? RiverSettingsPatch.CachedGenerator;
                 if (tg == null) return;
 
-                // On save-load the rivers list is empty — nothing to patch.
+                // On save-load the rivers list is empty on FF 1.1 — nothing to
+                // patch. FF 1.2 saves store the control points already flattened
+                // (this prefix ran before that save), so they need nothing either.
                 if (RiverSettingsPatch.IsLoadingSavedMap(tg)) return;
 
                 // waterY from computed GetWaterHeight (matches the carver's
@@ -455,9 +463,14 @@ namespace RiversRestored.Patches
                 var tg = tgComp as TerrainGenerator ?? RiverSettingsPatch.CachedGenerator;
                 if (tg == null) { Log("BTS03 postfix: TerrainGenerator instance not found"); return; }
 
-                // Skip on fresh gen — vanilla code already spawned the rivers
-                // from the populated _generationData.rivers list.
-                if (!RiverSettingsPatch.IsLoadingSavedMap(tg)) return;
+                // Fresh gen: vanilla code already spawned the rivers from the
+                // populated _generationData.rivers list — on FF 1.1. FF 1.2
+                // draws them only with the river DLC; Ff12Rivers fills in the rest.
+                if (!RiverSettingsPatch.IsLoadingSavedMap(tg))
+                {
+                    Ff12Rivers.DrawMissingRibbons(__instance, tg);
+                    return;
+                }
 
                 Log("BTS03 postfix: save-load detected, attempting river restore…");
 
@@ -1386,12 +1399,6 @@ namespace RiversRestored.Patches
                 if (waterY <= 0f) waterY = seaY;
                 Log($"Spawn: waterY={waterY:F2} from ComputeWaterY  (Sea Layer={seaY:F2})");
 
-                // Get the prefab via WaterPlane.waterPathPrefab
-                var prefabField = waterPlaneType!.GetField("waterPathPrefab",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                var prefabObj = prefabField?.GetValue(waterPlane) as UnityEngine.Object;
-                if (prefabObj == null) { Log("Spawn: waterPathPrefab is null"); return 0; }
-
                 // Get/create the "Rivers" bucket parent
                 Transform? riversBucket = terrainGO.transform.Find("Rivers");
                 if (riversBucket == null)
@@ -1410,6 +1417,17 @@ namespace RiversRestored.Patches
                     riversBucket = terrainGO.transform;
                     Log("Spawn: couldn't get/create 'Rivers' bucket — parenting to terrain root");
                 }
+
+                // FF 1.2 has no waterPathPrefab or riverMaterial: the ribbon is
+                // the river DLC's prefab or one built from base-game parts.
+                if (Ff12Rivers.IsFF12)
+                    return Ff12Rivers.DrawRibbonsFromSidecar(rivers, tg, terrain2, waterPlane, riversBucket, waterY);
+
+                // Get the prefab via WaterPlane.waterPathPrefab
+                var prefabField = waterPlaneType!.GetField("waterPathPrefab",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var prefabObj = prefabField?.GetValue(waterPlane) as UnityEngine.Object;
+                if (prefabObj == null) { Log("Spawn: waterPathPrefab is null"); return 0; }
 
                 // Get river material from Terrain2Builder
                 var riverMatField = terrain2BuilderType!.GetField("riverMaterial",

@@ -1,27 +1,13 @@
-[h1]Rivers Restored v1.8.1[/h1]
-Save fixes and speed. Maps look the same.
-
-[h2]Fixed[/h2]
-[list]
-[*][b]Autosaves no longer swap rivers between towns.[/b] Every town's autosaves are named AutoSave 1 and AutoSave 2, so loading one town's autosave could restore another town's rivers and lose its coast. River and coast data are now stored per town. Older saves still load, and a save whose data another town overwrote loads without rivers instead of with the wrong ones.
-[*][b]Loading a save after a map preview no longer hangs.[/b] A preview that timed out could freeze the next save load.
-[/list]
+[h1]Rivers Restored v1.9.0[/h1]
+Farthest Frontier 1.2 support, coastal rivers fixed on 1.2, and a Wasteland map button. Still works on 1.1.2a.
 
 [h2]New[/h2]
 [list]
-[*][b]Saved preview images show their seed.[/b] Each PNG in [code]UserData/RiversRestored/Previews/[/code] has the seed code in its corner and at the start of its file name.
+[*][b]Works on Farthest Frontier 1.2.[/b] 1.2 changed how the game makes rivers, which broke RR 1.8.1. RR now sets the river count the new way, draws its own river surface with the base game's river material, and restores rivers when you load a town. It doesn't use or unlock the upcoming Riverlands DLC.
+[*][b]Wasteland map type.[/b] The New Settlement screen now has a Wasteland button. Wasteland is a base-game map the game normally shows only as a rare Random pick. Turn it off with the ShowWastelandMapType setting.
 [/list]
 
-[h2]Faster[/h2]
+[h2]Fixed[/h2]
 [list]
-[*][b]New maps[/b] skip work the game throws away: terrain writes it overwrites a moment later (about 3 seconds on a Large map) and scene-wide asset scans (about 0.4 seconds each).
-[*][b]Save loads, autosaves, and the New Settlement screen[/b] no longer repeat a slow lookup that cost about 45 ms each time: about a dozen times per load, and twice per frame while the map preview showed.
-[*][b]The main menu stays smooth[/b] after you preview a map.
-[*]Less log spam: diagnostics that ran for every player now need VerboseDiagnostics.
-[/list]
-
-[h2]Changed[/h2]
-[list]
-[*][b]Fishermen spread out along rivers[/b] instead of crowding the same spot.
-[*]The Flowing-Water Animation setting now says what it costs: graphics-card time, not CPU.
+[*][b]Coastal maps on 1.2 generate rivers again.[/b] With Coastal Maps on, 1.2 rejected every river that ran to the sea, so maps came out with no rivers. Rivers can now end at the coast.
 [/list]

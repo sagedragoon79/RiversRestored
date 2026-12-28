@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.9.0 — 2026-12-28
+
+Farthest Frontier 1.2 support, a fix for rivers on coastal 1.2 maps, and a Wasteland map-type button. RR still runs on 1.1.2a.
+
+### Added
+
+- **Farthest Frontier 1.2 support** ([Patches/Ff12Rivers.cs](Patches/Ff12Rivers.cs), [Patches/RiverSettingsPatch.cs](Patches/RiverSettingsPatch.cs), [Patches/RiverPersistence.cs](Patches/RiverPersistence.cs)). 1.2 moved rivers into the paid DLC_002 "Riverlands" theme and removed `RiverSettings.numRivers`, so RR 1.8.1 broke there.
+  - RR sets the river count through the new `TerrainGenerator.GetNumRivers()` instead of the removed setting.
+  - On load, RR skips the game's own river re-run when the save has no recorded seed for the river stages (RR runs those stages itself, so the game would throw `KeyNotFoundException`). Rivers come back from RR's sidecar as before.
+  - The river surface is built at run time from the base game's `terrain2/materials/terrain2river` material. RR never loads the DLC river prefab and never skips a DLC ownership check.
+  - The surface is drawn for new maps and for loaded towns, from the sidecar.
+- **Wasteland map-type button** ([Patches/WastelandMapType.cs](Patches/WastelandMapType.cs)). Wasteland is a complete base-game map type (theme 5, no DLC) with no button on the New Settlement screen: the game shows it only as a rare Random pick after a tier 3 Town Center, or from a typed seed. RR adds a button that uses the game's own selection, so picking it rolls a seed in Wasteland's range. The button copies a visible map-type button (the scene also holds a hidden, DLC-only Riverlands button), and its tooltip shows a Wasteland description with unknown resource ratings. Setting: **ShowWastelandMapType** (on by default).
+
+### Fixed
+
+- **Rivers on coastal maps in 1.2** ([Patches/RiverToSea.cs](Patches/RiverToSea.cs)). 1.2 added river checks that reject a river whose path touches water, and no longer stops a river walk when it reaches water. With Coastal Maps on and a nonzero rivers-to-sea share, every steered river was rejected, the candidate list drained after about 200 attempts, and maps generated with no rivers. On 1.2, a walk that reaches the sea now ends there, and `CheckIfRiverUnderwater` counts sea cells as dry while RR steers a river to the coast. Steering gives up after 40 attempts on 1.2.
+
 ## v1.8.1 — 2026-11-05
 
 Save fix, performance, and seed codes on saved preview images. No change to how maps look.

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
@@ -31,6 +32,11 @@ namespace RiversRestored.Patches
     {
         private const int MaxAttempts = 300;
 
+        // FF 1.2 drops the start/end points of every failed walk, so the candidate
+        // list runs dry after roughly 200 failures and the map gets no rivers at all.
+        // Hand back to vanilla much sooner there.
+        private static int AttemptCap => Ff12Rivers.IsFF12 ? 40 : MaxAttempts;
+
         private static int _attempts;
         private static int _retargeted;
         private static int _lakeVetoes;
@@ -56,6 +62,17 @@ namespace RiversRestored.Patches
                 harmony.Patch(target, prefix: new HarmonyMethod(
                     typeof(RiverToSea).GetMethod(nameof(RecurseRiverPrefix), BindingFlags.Static | BindingFlags.NonPublic)));
                 CoastLog.Msg($"Hooked RecurseRiver (prefix, rivers to sea; interpolatedHeight={(_interpolatedHeight != null ? "OK" : "MISSING")})");
+
+                // FF 1.2 rejects any river path that touches water below the water
+                // plane (CheckIfRiverUnderwater), which rejects every river that
+                // reaches the sea. Steered rivers get the sea exempted.
+                MethodInfo? underwater = AccessTools.Method(typeof(TerrainGenerator), "CheckIfRiverUnderwater");
+                if (underwater != null)
+                {
+                    harmony.Patch(underwater, prefix: new HarmonyMethod(
+                        typeof(RiverToSea).GetMethod(nameof(CheckIfRiverUnderwaterPrefix), BindingFlags.Static | BindingFlags.NonPublic)));
+                    CoastLog.Msg("Hooked CheckIfRiverUnderwater (FF 1.2: the sea counts as dry for rivers steered to it)");
+                }
             }
             catch (Exception ex)
             {
@@ -84,7 +101,7 @@ namespace RiversRestored.Patches
 
         // Parameter names must match the original: (river, p, end, averageDir, limit, pointsUsed).
         private static bool RecurseRiverPrefix(TerrainGenerator __instance, TerrainRiver river, VoronoiPoint p,
-            ref VoronoiPoint end, ref bool __result)
+            ref VoronoiPoint end, List<VoronoiPoint> pointsUsed, ref bool __result)
         {
             try
             {
@@ -103,12 +120,12 @@ namespace RiversRestored.Patches
                     var rivers = __instance.Data.rivers;
                     if (rivers != null && rivers.Count >= want) return true;  // enough rivers already steered
 
-                    if (_attempts >= MaxAttempts)
+                    if (_attempts >= AttemptCap)
                     {
                         if (!_gaveUp)
                         {
                             _gaveUp = true;
-                            CoastLog.Warning($"Rivers to sea: no walk reached the sea in {MaxAttempts} attempts on this map; " +
+                            CoastLog.Warning($"Rivers to sea: no walk reached the sea in {AttemptCap} attempts on this map; " +
                                              "vanilla places the remaining rivers.");
                         }
                         return true;
@@ -140,7 +157,18 @@ namespace RiversRestored.Patches
 
                 float h = (float)_interpolatedHeight.Invoke(__instance, new object[] { (float)p.x, (float)p.y });
                 if (h > __instance.GetWaterHeight()) return true;   // still on land: walk on
-                if (IsSea(__instance, p)) return true;              // reached the sea: vanilla adds the point and stops
+                if (IsSea(__instance, p))
+                {
+                    // Reached the sea. FF 1.1 adds this point and stops by itself.
+                    // FF 1.2 dropped that stop and would walk on across the sea, so
+                    // do what 1.1 did: add the point and end the walk successfully.
+                    if (!Ff12Rivers.IsFF12) return true;
+                    river.points.Add(new TerrainRiver.ControlPoint((float)p.x, h, (float)p.y, 0f, 0f));
+                    pointsUsed?.Add(p);
+                    p.userdata = new object();
+                    __result = true;
+                    return false;
+                }
 
                 // Below water but not the sea: a lake or pond would end this river.
                 // Fail the walk so Stage 38 retries with a new start.
@@ -153,6 +181,88 @@ namespace RiversRestored.Patches
                 CoastLog.Error($"RecurseRiverPrefix failed: {ex}");
                 return true;
             }
+        }
+
+        /// <summary>
+        /// FF 1.2's validity test for each cell of a river path. Vanilla fails the
+        /// river when the cell, a cell beside it, or the centre of a nearby water area
+        /// sits below the water plane. For a walk this class steered to the sea, this
+        /// runs the same test but counts sea cells (and the sea's own area) as dry, so
+        /// the river can reach the coast. Every other river gets the vanilla test.
+        /// </summary>
+        private static bool CheckIfRiverUnderwaterPrefix(TerrainGenerator __instance, int x, int z, object data,
+            ref bool __result)
+        {
+            try
+            {
+                if (_activeWalk == null) return true;
+                var gd = __instance.Data;
+                if (gd?.heightNoise == null) return true;
+                FindSea(__instance);
+                if (!_sea.HasValue) return true;
+
+                var ms = __instance.mapSettings;
+                int max = ms.heightmapResolution - 1;
+                float threshold = __instance.GetWaterHeight() / ms.height;
+                bool Wet(int cx, int cz)
+                {
+                    cx = Mathf.Clamp(cx, 0, max);
+                    cz = Mathf.Clamp(cz, 0, max);
+                    return gd.heightNoise[cx, cz] < threshold && !IsSeaCell(cx, cz);
+                }
+
+                __result = false;
+                if (Wet(x, z)) return false;
+
+                float reach = ms.height > 0 ? __instance.riverSettings.maxWidth * 2f : 0f;
+                var sea = _sea.Value;
+                foreach (var a in gd.waterAreas)
+                {
+                    if (a.minX == sea.minX && a.minZ == sea.minZ && a.maxX == sea.maxX && a.maxZ == sea.maxZ) continue;
+                    int mx = (a.minX + a.maxX) / 2, mz = (a.minZ + a.maxZ) / 2;
+                    if (mx < 0 || mx > max || mz < 0 || mz > max) continue;
+                    if (Vector2.Distance(new Vector2(mx, mz), new Vector2(x, z)) <= reach && Wet(mx, mz)) return false;
+                }
+
+                Vector3 heading = data is Vector3 v ? v : Vector3.forward;
+                Vector3 side = new Vector3(-heading.z, 0f, heading.x);
+                const int steps = 2;
+                float stepLen = reach / steps;
+                for (int s = -1; s <= 1; s += 2)
+                    for (int j = 1; j <= steps; j++)
+                    {
+                        Vector3 o = side * (stepLen * j * s);
+                        if (Wet(x + Mathf.RoundToInt(o.x), z + Mathf.RoundToInt(o.z))) return false;
+                    }
+
+                __result = true;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                CoastLog.Error($"CheckIfRiverUnderwaterPrefix failed: {ex.Message}");
+                return true;
+            }
+        }
+
+        private static void FindSea(TerrainGenerator tg)
+        {
+            if (_seaLookedUp) return;
+            _seaLookedUp = true;
+            WaterType? ocean = tg.waterSettings.oceanType;
+            foreach (var a in tg.Data.waterAreas)
+            {
+                if (ocean != null && a.waterType == ocean) { _sea = a; break; }
+            }
+        }
+
+        private static bool IsSeaCell(int cx, int cz)
+        {
+            if (!_sea.HasValue) return false;
+            var a2 = _sea.Value;
+            if (a2.points == null) return false;
+            int px = cx - a2.minX, pz = cz - a2.minZ;
+            return px >= 0 && pz >= 0 && px < a2.points.GetLength(0) && pz < a2.points.GetLength(1) && a2.points[px, pz];
         }
 
         private static bool IsSea(TerrainGenerator tg, VoronoiPoint p)

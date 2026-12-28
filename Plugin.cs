@@ -105,7 +105,7 @@ namespace RiversRestored
 
     public class RiversRestoredMod : MelonMod
     {
-        public const string Version = "1.8.1";
+        public const string Version = "1.9.0";
 
         public static RiversRestoredMod Instance { get; private set; } = null!;
         public static MelonLogger.Instance Log => Instance.LoggerInstance;
@@ -118,6 +118,7 @@ namespace RiversRestored
 
         // ── Coastal Maps (v1.7.0) — independent of RiversEnabled ───────────
         public static MelonPreferences_Entry<bool> CoastalMapsEnabled { get; private set; } = null!;
+        public static MelonPreferences_Entry<bool> ShowWastelandMapType { get; private set; } = null!;
         public static MelonPreferences_Entry<CoastEdge> CoastEdgeChoice { get; private set; } = null!;
         public static MelonPreferences_Entry<float> CoastlineDistance { get; private set; } = null!;
         public static MelonPreferences_Entry<float> CoastBeachWidth { get; private set; } = null!;
@@ -1049,6 +1050,13 @@ namespace RiversRestored
                              "for diagnosis. Leave OFF for normal play — the log gets " +
                              "noisy fast.");
 
+            ShowWastelandMapType = cat.CreateEntry("ShowWastelandMapType", true,
+                display_name: "Show Wasteland Map Type",
+                description: "When ON (default), New Settlement lists the Wasteland map type. It's a complete " +
+                             "base-game map the start menu has no button for (you normally only get it as a " +
+                             "rare Random pick after reaching a tier-3 Town Center). FF 1.2 or later. Takes " +
+                             "effect the next time the New Settlement screen opens.");
+
             // ── Coastal Maps (v1.7.0) ───────────────────────────────────────
             // Independent of RiversEnabled: the coast works with rivers off.
             // Ported from the standalone Coastal Kingdom prototype (SageDragoon,
@@ -1178,6 +1186,7 @@ namespace RiversRestored
             try
             {
                 Patches.RiverSettingsPatch.Apply(HarmonyInstance);
+                Patches.Ff12Rivers.Apply(HarmonyInstance);
                 Patches.RiverPersistence.Apply(HarmonyInstance);
                 Patches.FishingShackPatch.Apply(HarmonyInstance);
                 Patches.WildlifeRiverPatch.Apply(HarmonyInstance);
@@ -1192,6 +1201,7 @@ namespace RiversRestored
                 Patches.CoastPatches.Apply(HarmonyInstance);
                 Patches.CoastPersistence.Apply(HarmonyInstance);
                 Patches.RiverToSea.Apply(HarmonyInstance);
+                Patches.WastelandMapType.Apply(HarmonyInstance);
                 Patches.MapEdgePatches.Apply(HarmonyInstance);
                 Log.Msg($"[RR] Rivers Restored {Version} loaded. NumRivers={NumRivers.Value}, " +
                         $"RiversEnabled={RiversEnabled.Value}, CoastalMapsEnabled={CoastalMapsEnabled.Value}, " +
